@@ -73,8 +73,34 @@ def _meaningful(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_LONG_LINE = 200
+_LONG_LINE_SPLIT = re.compile(r"(?<=[,;{}\[\]>])")
+
+
+def _units(text: str) -> list[str]:
+    """Split text into whitespace-normalized, non-empty lines for comparison.
+
+    Lines longer than ``_LONG_LINE`` (minified JSON, JS or HTML) are split after
+    common delimiters, so one huge line does not count as a single unit.
+    """
+    units: list[str] = []
+    for raw in text.splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        if len(line) > _LONG_LINE:
+            units.extend(part.strip() for part in _LONG_LINE_SPLIT.split(line) if part.strip())
+        else:
+            units.append(line)
+    return units
+
+
 def similarity(a: str, b: str) -> float:
     """Similarity ratio in [0, 1] between two texts, ignoring whitespace differences.
+
+    Texts are compared line by line (after normalizing whitespace inside each line
+    and dropping blank lines), like a diff. Comparing characters instead is
+    quadratic in file size and made large tasks take minutes.
 
     Very small texts are ignored (ratio 0) because short files such as an empty
     ``__init__.py`` match each other trivially.
@@ -82,9 +108,11 @@ def similarity(a: str, b: str) -> float:
     left, right = _meaningful(a), _meaningful(b)
     if len(left) < 40 or len(right) < 40:
         return 0.0
+    if left == right:
+        return 1.0
     if len(left) > MAX_COMPARE_BYTES or len(right) > MAX_COMPARE_BYTES:
-        return 1.0 if left == right else 0.0
-    matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+        return 0.0
+    matcher = difflib.SequenceMatcher(None, _units(a), _units(b), autojunk=False)
     if matcher.real_quick_ratio() < 0.5 or matcher.quick_ratio() < 0.5:
         return 0.0
     return matcher.ratio()
