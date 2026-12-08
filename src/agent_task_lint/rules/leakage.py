@@ -1,0 +1,266 @@
+"""ATL2xx: hidden material (tests, oracle, answers) reachable by the agent."""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+from collections.abc import Iterator
+from pathlib import Path
+
+from agent_task_lint.analysis.files import read_text, sha256_file, similarity
+from agent_task_lint.model import Family, Hit, Severity
+from agent_task_lint.registry import rule
+from agent_task_lint.task import TaskContext, is_test_filename
+
+_SUSPICIOUS = re.compile(
+    r"^(solve|solutions?|oracle|answers?|expected|golden|ground[_-]?truth)([._-].*)?$", re.I
+)
+
+
+def short(value: object, limit: int = 24) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _meaningful_length(text: str) -> int:
+    return len(re.sub(r"\s+", "", text))
+
+
+@rule(
+    "ATL201",
+    "dockerfile-copies-hidden-files",
+    Severity.ERROR,
+    Family.LEAKAGE,
+    summary="The Dockerfile COPYs or ADDs the tests or solution directory (or the whole task "
+    "directory) into the agent's image.",
+    rationale="Anything baked into the image is readable by the agent. A copied test file "
+    "hands over the expected outputs; a copied oracle hands over the answer.",
+    hint="Keep tests/ and solution/ out of the image; the harness should copy tests in only "
+    "after the agent finishes.",
+)
+def dockerfile_copies_hidden(ctx: TaskContext) -> Iterator[Hit]:
+    if not ctx.dockerfile:
+        return
+    layout = ctx.layout
+    hidden_dirs = {Path(layout.tests).name, Path(layout.solution).name}
+    hidden_files = {Path(layout.solve_script).name, Path(layout.test_script).name}
+    hidden_files |= {p.name for p in ctx.test_files if is_test_filename(p.name)}
+    root_context = posixpath.normpath(layout.docker_context) == "."
+    for ins in ctx.dockerfile:
+        if ins.keyword not in ("COPY", "ADD") or "from" in ins.flags or len(ins.args) < 2:
+            continue
+        for source in ins.args[:-1]:
+            norm = posixpath.normpath(source)
+            parts = [p for p in norm.split("/") if p not in ("", ".", "..")]
+            if root_context and norm in (".", "*") and not _dockerignored(ctx, hidden_dirs):
+                yield Hit(
+                    f"{ins.keyword} {source} copies the whole task directory, including "
+                    f"{', '.join(sorted(hidden_dirs))}, into the image",
+                    ctx.dockerfile_path,
+                    ins.line,
+                    1,
+                )
+                continue
+            leaked = [p for p in parts if p in hidden_dirs] or (
+                [parts[-1]] if parts and parts[-1] in hidden_files else []
+            )
+            if leaked:
+                yield Hit(
+                    f"{ins.keyword} {source} puts hidden grading material ({leaked[0]}) "
+                    "into the agent's image",
+                    ctx.dockerfile_path,
+                    ins.line,
+                    1,
+                )
+
+
+def _dockerignored(ctx: TaskContext, names: set[str]) -> bool:
+    text = read_text(ctx.root / ".dockerignore")
+    if not text:
+        return False
+    entries = {line.strip().strip("/") for line in text.splitlines() if line.strip()}
+    return names <= entries
+
+
+def _compare_hits(ctx: TaskContext, candidates: list[tuple[str, str, str, bool]]) -> Iterator[Hit]:
+    """Compare environment files with hidden files.
+
+    ``candidates`` holds (description, target path, text, allow_same_place).
+    ``allow_same_place`` exempts near-identical files at the same path, which is what
+    an oracle that patches an environment file is expected to produce.
+    """
+    threshold = ctx.settings.similarity_threshold
+    for env_file in ctx.environment_text_files:
+        if env_file.path == ctx.dockerfile_path:
+            continue
+        for description, target, text, allow_same_place in candidates:
+            if _meaningful_length(text) < 40:
+                continue
+            same_place = env_file.rel == target or env_file.path.name == posixpath.basename(target)
+            if env_file.text == text:
+                yield Hit(
+                    f"{ctx.layout.environment}/{env_file.rel} is identical to {description}",
+                    env_file.path,
+                    1,
+                )
+                break
+            if same_place and allow_same_place:
+                continue
+            ratio = similarity(env_file.text, text)
+            if ratio >= threshold:
+                yield Hit(
+                    f"{ctx.layout.environment}/{env_file.rel} is {ratio:.0%} similar to "
+                    f"{description}",
+                    env_file.path,
+                    1,
+                )
+                break
+
+
+@rule(
+    "ATL202",
+    "environment-contains-solution",
+    Severity.ERROR,
+    Family.LEAKAGE,
+    summary="A file in the environment is identical or near-identical to the oracle script, "
+    "a file in solution/, or a file that solve.sh writes with a heredoc.",
+    rationale="If the answer is already on disk the agent can copy it, and a null agent "
+    "may pass outright.",
+    hint="Remove the file from environment/, or make the environment hold the broken "
+    "starting state rather than the fixed one.",
+)
+def environment_contains_solution(ctx: TaskContext) -> Iterator[Hit]:
+    candidates: list[tuple[str, str, str, bool]] = []
+    for artifact in ctx.solution_artifacts:
+        source = ctx.rel(artifact.source)
+        if artifact.line == 1 and artifact.source.suffix in (".sh", ".bash"):
+            candidates.append(
+                (f"the oracle script {source}", artifact.target, artifact.text, False)
+            )
+        elif artifact.line == 1:
+            candidates.append((f"the solution file {source}", artifact.target, artifact.text, True))
+        else:
+            description = f"the file {source}:{artifact.line} writes to {artifact.target}"
+            candidates.append((description, artifact.target, artifact.text, True))
+    yield from _compare_hits(ctx, candidates)
+    yield from _binary_matches(ctx, ctx.solution_files, "solution")
+
+
+def _binary_matches(ctx: TaskContext, hidden: list[Path], what: str) -> Iterator[Hit]:
+    env_binary = [p for p in ctx.environment_files if read_text(p) is None]
+    if not env_binary:
+        return
+    digests = {}
+    for path in hidden:
+        if read_text(path) is None:
+            digest = sha256_file(path)
+            if digest:
+                digests[digest] = path
+    for path in env_binary:
+        match = digests.get(sha256_file(path) or "")
+        if match is not None:
+            yield Hit(
+                f"{ctx.rel(path)} is byte-identical to the {what} file {ctx.rel(match)}",
+                path,
+            )
+
+
+@rule(
+    "ATL203",
+    "environment-contains-tests",
+    Severity.ERROR,
+    Family.LEAKAGE,
+    summary="A file in the environment is identical or near-identical to a hidden test file.",
+    rationale="Visible copies of the grader reveal exactly which outputs are checked, "
+    "which invites special-casing instead of solving.",
+    hint="Remove the copy from environment/. Ship separate, smaller public examples if the "
+    "agent needs them.",
+)
+def environment_contains_tests(ctx: TaskContext) -> Iterator[Hit]:
+    candidates = [
+        (f"the hidden test file {ctx.rel(f.path)}", f.rel, f.text, False)
+        for f in ctx.test_text_files
+    ]
+    yield from _compare_hits(ctx, candidates)
+    yield from _binary_matches(ctx, ctx.test_files, "test")
+
+
+@rule(
+    "ATL204",
+    "expected-answer-in-environment",
+    Severity.WARNING,
+    Family.LEAKAGE,
+    summary="An answer-like literal the tests expect (a hash, token or precise number) "
+    "appears in a file the agent can read.",
+    rationale="Precise expected values have no business in the agent's inputs; finding one "
+    "there usually means a stale output or notes file leaked the answer.",
+    hint="Delete or regenerate the file so the expected value is not present, or state the "
+    "value in instruction.md if it is meant to be given.",
+)
+def expected_answer_in_environment(ctx: TaskContext) -> Iterator[Hit]:
+    instruction = ctx.instruction_corpus
+    for literal in ctx.literals.answers:
+        value = literal.value
+        if isinstance(value, str):
+            if instruction.contains_text(value):
+                continue
+            pattern = re.compile(re.escape(value), re.I)
+        else:
+            if instruction.contains_number(value):
+                continue
+            pattern = re.compile(r"(?<![\d.])" + re.escape(repr(value)) + r"(?![\d])")
+        for env_file in ctx.environment_text_files:
+            line = env_file.line_matching(pattern)
+            if line is not None:
+                yield Hit(
+                    f"{ctx.layout.environment}/{env_file.rel} contains {short(value)!r}, which "
+                    f"{ctx.rel(literal.path)}:{literal.line} expects as an answer",
+                    env_file.path,
+                    line,
+                )
+
+
+@rule(
+    "ATL205",
+    "git-history-in-environment",
+    Severity.ERROR,
+    Family.LEAKAGE,
+    summary="The environment contains a .git directory or file.",
+    rationale="Git history can hold the original, fixed version of the code or the "
+    "commit that introduced the planted bug. `git log -p` is an answer key.",
+    hint="Remove .git from environment/, or copy a clean export (git archive) instead.",
+)
+def git_history_in_environment(ctx: TaskContext) -> Iterator[Hit]:
+    root = ctx.environment_dir
+    if not root.is_dir():
+        return
+    for current, dirs, files in os.walk(root):
+        if ".git" in dirs or ".git" in files:
+            path = Path(current) / ".git"
+            yield Hit(f"{ctx.rel(path)} exposes version control history to the agent", path)
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+
+
+@rule(
+    "ATL206",
+    "suspicious-filename-in-environment",
+    Severity.WARNING,
+    Family.LEAKAGE,
+    summary="A file or folder in the environment is named like an answer: solve.sh, "
+    "solution.py, expected_output.txt, answers.json, golden/...",
+    rationale="Files named like answers usually are answers, left behind while authoring the task.",
+    hint="Delete the file, or rename it if it is a legitimate input.",
+)
+def suspicious_filename(ctx: TaskContext) -> Iterator[Hit]:
+    for path in ctx.environment_files:
+        if path == ctx.dockerfile_path:
+            continue
+        rel = ctx.environment_rel(path)
+        for part in rel.split("/"):
+            if _SUSPICIOUS.match(part):
+                yield Hit(
+                    f"{ctx.layout.environment}/{rel} looks like an answer file ({part!r})",
+                    path,
+                )
+                break

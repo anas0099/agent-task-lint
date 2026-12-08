@@ -1,0 +1,325 @@
+"""A loaded task package with lazily computed, cached views for the rules."""
+
+from __future__ import annotations
+
+import posixpath
+import re
+import sys
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from typing import Any
+
+from agent_task_lint.analysis.corpus import Corpus
+from agent_task_lint.analysis.dockerfile import Instruction, parse_dockerfile
+from agent_task_lint.analysis.files import TextFile, read_text, walk_files
+from agent_task_lint.analysis.literals import LiteralReport, extract
+from agent_task_lint.analysis.pyast import PyModule
+from agent_task_lint.config import Settings
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
+
+_TOML_LINE = re.compile(r"line (\d+), column (\d+)")
+_HEREDOC_MARK = re.compile(r"<<-?\s*([\"']?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_REDIRECT = re.compile(r"(?<![<\d&])>{1,2}\s*([^\s<>|;&]+)")
+_TEE = re.compile(r"\btee\s+(?:-a\s+)?([^\s<>|;&-][^\s<>|;&]*)")
+_VAR_PREFIX = re.compile(r"^(\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*)/")
+
+
+@dataclass(frozen=True)
+class Artifact:
+    """A file the oracle ships or writes: a file in solution/ or a heredoc in solve.sh."""
+
+    source: Path
+    line: int
+    target: str
+    text: str
+
+
+def is_test_filename(name: str) -> bool:
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+class TaskContext:
+    """Everything the rules need to know about one task package."""
+
+    def __init__(self, root: Path, settings: Settings) -> None:
+        self.root = root
+        self.settings = settings
+        self.layout = settings.layout
+
+    # Paths -------------------------------------------------------------------
+
+    def path(self, rel: str) -> Path:
+        return self.root / rel
+
+    @property
+    def instruction_path(self) -> Path:
+        return self.path(self.layout.instruction)
+
+    @property
+    def config_path(self) -> Path:
+        return self.path(self.layout.task_config)
+
+    @property
+    def environment_dir(self) -> Path:
+        return self.path(self.layout.environment)
+
+    @property
+    def tests_dir(self) -> Path:
+        return self.path(self.layout.tests)
+
+    @property
+    def solution_dir(self) -> Path:
+        return self.path(self.layout.solution)
+
+    @property
+    def dockerfile_path(self) -> Path:
+        return self.path(self.layout.dockerfile)
+
+    @property
+    def solve_script(self) -> Path:
+        return self.path(self.layout.solve_script)
+
+    @property
+    def test_script(self) -> Path:
+        return self.path(self.layout.test_script)
+
+    # Instruction and config --------------------------------------------------
+
+    @cached_property
+    def instruction_text(self) -> str:
+        return read_text(self.instruction_path) or ""
+
+    @cached_property
+    def _config(self) -> tuple[dict[str, Any] | None, str | None, int | None]:
+        path = self.config_path
+        if not path.is_file():
+            return None, None, None
+        try:
+            return tomllib.loads(path.read_text(encoding="utf-8")), None, None
+        except (OSError, UnicodeDecodeError) as exc:
+            return None, str(exc), None
+        except tomllib.TOMLDecodeError as exc:
+            match = _TOML_LINE.search(str(exc))
+            return None, str(exc), int(match.group(1)) if match else None
+
+    @property
+    def config(self) -> dict[str, Any] | None:
+        return self._config[0]
+
+    @property
+    def config_error(self) -> tuple[str, int | None] | None:
+        _, error, line = self._config
+        return (error, line) if error else None
+
+    @cached_property
+    def config_text(self) -> str:
+        return read_text(self.config_path) or ""
+
+    def config_value(self, dotted: str) -> Any:
+        current: Any = self.config
+        for part in dotted.split("."):
+            if not isinstance(current, dict) or part not in current:
+                return None
+            current = current[part]
+        return current
+
+    def config_key_line(self, dotted: str) -> int | None:
+        """Best-effort line number of a dotted key in task.toml."""
+        *tables, key = dotted.split(".")
+        wanted = ".".join(tables)
+        current = ""
+        pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+        for number, line in enumerate(self.config_text.splitlines(), start=1):
+            header = re.match(r"^\s*\[+\s*([^\]]+?)\s*\]+", line)
+            if header:
+                current = header.group(1).strip()
+                continue
+            if current == wanted and pattern.match(line):
+                return number
+        return None
+
+    @cached_property
+    def task_id(self) -> str:
+        value = self.config_value("id") or self.config_value("metadata.id")
+        return str(value) if value else self.root.name
+
+    # Environment ---------------------------------------------------------------
+
+    @cached_property
+    def environment_files(self) -> list[Path]:
+        return list(walk_files(self.environment_dir))
+
+    def environment_rel(self, path: Path) -> str:
+        return path.relative_to(self.environment_dir).as_posix()
+
+    @cached_property
+    def environment_text_files(self) -> list[TextFile]:
+        files: list[TextFile] = []
+        for path in self.environment_files:
+            text = read_text(path)
+            if text is not None:
+                files.append(TextFile(path, self.environment_rel(path), text))
+        return files
+
+    @cached_property
+    def environment_rel_paths(self) -> set[str]:
+        return {self.environment_rel(p) for p in self.environment_files}
+
+    @cached_property
+    def environment_basenames(self) -> set[str]:
+        return {p.name for p in self.environment_files}
+
+    @cached_property
+    def environment_module_names(self) -> set[str]:
+        names: set[str] = set()
+        for path in self.environment_files:
+            if path.suffix == ".py" and path.stem != "__init__":
+                names.add(path.stem)
+            if path.name == "__init__.py":
+                names.add(path.parent.name)
+        return names
+
+    @cached_property
+    def dockerfile(self) -> list[Instruction] | None:
+        text = read_text(self.dockerfile_path)
+        return parse_dockerfile(text) if text is not None else None
+
+    @cached_property
+    def corpus(self) -> Corpus:
+        environment: list[str] = []
+        if self.settings.search_environment:
+            environment = [f.text for f in self.environment_text_files]
+        return Corpus(self.instruction_text, environment)
+
+    @cached_property
+    def instruction_corpus(self) -> Corpus:
+        return Corpus(self.instruction_text)
+
+    # Tests -------------------------------------------------------------------
+
+    @cached_property
+    def test_files(self) -> list[Path]:
+        return list(walk_files(self.tests_dir))
+
+    @cached_property
+    def test_basenames(self) -> set[str]:
+        return {p.name for p in self.test_files}
+
+    @cached_property
+    def python_modules(self) -> list[PyModule]:
+        modules: list[PyModule] = []
+        for path in self.test_files:
+            if path.suffix != ".py":
+                continue
+            source = read_text(path) or ""
+            modules.append(PyModule.parse(path, source, is_test_filename(path.name)))
+        return modules
+
+    @cached_property
+    def test_modules(self) -> list[PyModule]:
+        return [m for m in self.python_modules if m.is_test_file]
+
+    @cached_property
+    def tests_module_names(self) -> set[str]:
+        names = {m.path.stem for m in self.python_modules}
+        names |= {p.parent.name for p in self.test_files if p.name == "__init__.py"}
+        return names
+
+    @cached_property
+    def shell_scripts(self) -> list[TextFile]:
+        scripts: list[TextFile] = []
+        for path in self.test_files:
+            if path.suffix == ".sh":
+                text = read_text(path)
+                if text is not None:
+                    scripts.append(TextFile(path, path.relative_to(self.root).as_posix(), text))
+        return scripts
+
+    @cached_property
+    def test_text_files(self) -> list[TextFile]:
+        files: list[TextFile] = []
+        for path in self.test_files:
+            text = read_text(path)
+            if text is not None:
+                files.append(TextFile(path, path.relative_to(self.tests_dir).as_posix(), text))
+        return files
+
+    @cached_property
+    def literals(self) -> LiteralReport:
+        return extract(self.python_modules, self.environment_module_names, self.tests_module_names)
+
+    # Solution ------------------------------------------------------------------
+
+    @cached_property
+    def solution_files(self) -> list[Path]:
+        return list(walk_files(self.solution_dir))
+
+    @cached_property
+    def solution_artifacts(self) -> list[Artifact]:
+        artifacts: list[Artifact] = []
+        for path in self.solution_files:
+            text = read_text(path)
+            if text is None:
+                continue
+            rel = path.relative_to(self.solution_dir).as_posix()
+            artifacts.append(Artifact(path, 1, rel, text))
+            if path.suffix == ".sh":
+                artifacts.extend(heredoc_writes(path, text))
+        return artifacts
+
+    # Helpers -------------------------------------------------------------------
+
+    def rel(self, path: Path) -> str:
+        try:
+            return path.relative_to(self.root).as_posix()
+        except ValueError:
+            return str(path)
+
+    def workspace_rel(self, value: str) -> str | None:
+        """Map an absolute in-container path to a path relative to the agent workdir."""
+        workdir = self.settings.agent_workdir.rstrip("/") + "/"
+        if value.startswith(workdir):
+            return value[len(workdir) :]
+        if value.startswith("./"):
+            return value[2:]
+        if not value.startswith("/") and not value.startswith("~"):
+            return value
+        return None
+
+    def is_agent_writable(self, value: str) -> bool:
+        if not value.startswith("/"):
+            return True
+        normalized = posixpath.normpath(value)
+        for prefix in (self.settings.agent_workdir, *self.settings.agent_writable_paths):
+            prefix = prefix.rstrip("/")
+            if normalized == prefix or normalized.startswith(prefix + "/"):
+                return True
+        return False
+
+
+def heredoc_writes(path: Path, text: str) -> list[Artifact]:
+    """Files written by ``cat > FILE <<EOF`` or ``tee FILE <<EOF`` heredocs in a script."""
+    artifacts: list[Artifact] = []
+    lines = text.splitlines()
+    for number, line in enumerate(lines, start=1):
+        mark = _HEREDOC_MARK.search(line)
+        if not mark or not re.search(r"\b(cat|tee)\b", line):
+            continue
+        rest = line[: mark.start()] + " " + line[mark.end() :]
+        found = _TEE.search(rest) or _REDIRECT.search(rest)
+        if not found:
+            continue
+        tag = mark.group(2)
+        body: list[str] = []
+        for candidate in lines[number:]:
+            if candidate.strip() == tag:
+                break
+            body.append(candidate)
+        target = _VAR_PREFIX.sub("", found.group(1).strip("'\""))
+        artifacts.append(Artifact(path, number, target, "\n".join(body) + ("\n" if body else "")))
+    return artifacts
