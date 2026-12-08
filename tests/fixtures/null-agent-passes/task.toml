@@ -1,0 +1,12 @@
+id = "null-agent-passes"
+difficulty = "easy"
+
+[metadata]
+category = "debugging"
+tags = ["python", "bugfix"]
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 60

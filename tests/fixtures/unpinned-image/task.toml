@@ -1,0 +1,12 @@
+id = "unpinned-image"
+difficulty = "easy"
+
+[metadata]
+category = "example"
+tags = ["dockerfile"]
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 60

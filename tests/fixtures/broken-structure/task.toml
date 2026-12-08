@@ -1,0 +1,7 @@
+id = "broken-structure"
+
+[agent]
+timeout_sec = -5
+
+[verifier]
+timeout_sec = "fast"

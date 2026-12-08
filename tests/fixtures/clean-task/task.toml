@@ -1,0 +1,13 @@
+id = "clean-task"
+difficulty = "easy"
+
+[metadata]
+category = "text-processing"
+tags = ["logs", "json"]
+author = "Anas Ansari"
+
+[agent]
+timeout_sec = 600
+
+[verifier]
+timeout_sec = 120

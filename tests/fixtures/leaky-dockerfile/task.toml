@@ -1,0 +1,12 @@
+id = "leaky-dockerfile"
+difficulty = "easy"
+
+[metadata]
+category = "security"
+tags = ["hashing"]
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 60

@@ -1,0 +1,11 @@
+2026-03-01T09:00:00Z INFO service started
+2026-03-01T09:00:02Z INFO listening on port 8080
+2026-03-01T09:01:15Z WARNING slow response from cache
+2026-03-01T09:02:40Z ERROR upstream timeout
+2026-03-01T09:03:05Z INFO retrying upstream
+2026-03-01T09:03:06Z ERROR upstream timeout
+2026-03-01T09:05:12Z WARNING disk usage at 81 percent
+2026-03-01T09:07:30Z INFO request served
+2026-03-01T09:09:44Z ERROR worker crashed
+2026-03-01T09:10:00Z INFO worker restarted
+2026-03-01T09:11:00Z INFO cleared ERROR backlog

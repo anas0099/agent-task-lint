@@ -1,0 +1,12 @@
+id = "trivial-tests"
+difficulty = "easy"
+
+[metadata]
+category = "programming"
+tags = ["python"]
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 60
