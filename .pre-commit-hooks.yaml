@@ -1,0 +1,8 @@
+- id: agent-task-lint
+  name: agent-task-lint
+  description: Lint AI agent benchmark tasks for leaked answers, reward hacks and unstated requirements.
+  entry: atl check
+  language: python
+  pass_filenames: false
+  files: (instruction\.md|task\.toml|Dockerfile|\.py|\.sh|\.toml)$
+  args: ["."]
