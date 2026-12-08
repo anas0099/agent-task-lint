@@ -5,17 +5,128 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from agent_task_lint.analysis.files import read_text, sha256_file, similarity
+from agent_task_lint.analysis.files import TextFile, read_text, sha256_file, similarity
 from agent_task_lint.model import Family, Hit, Severity
 from agent_task_lint.registry import rule
-from agent_task_lint.task import TaskContext, is_test_filename
+from agent_task_lint.task import Artifact, TaskContext, is_test_filename
 
 _SUSPICIOUS = re.compile(
     r"^(solve|solutions?|oracle|answers?|expected|golden|ground[_-]?truth)([._-].*)?$", re.I
 )
+# Names that mark a file as an answer or reference wherever the word appears.
+_ANSWER_NAME = re.compile(
+    r"(^|[_.-])(expected|golden|reference|answers?|oracle|truth|ground[_-]?truth|solutions?|"
+    r"solved)([_.-]|$)",
+    re.I,
+)
+# Dependency manifests and lock files: shared between the agent's image and the
+# verifier image on purpose, never grading logic.
+MANIFEST_FILES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "bun.lock",
+        "bun.lockb",
+        "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        "pipfile",
+        "pipfile.lock",
+        "setup.py",
+        "setup.cfg",
+        "cargo.toml",
+        "cargo.lock",
+        "go.mod",
+        "go.sum",
+        "gemfile",
+        "gemfile.lock",
+        "composer.json",
+        "composer.lock",
+        "environment.yml",
+        "environment.yaml",
+        "tsconfig.json",
+    }
+)
+_JS_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
+_CODE_SUFFIXES = _JS_SUFFIXES | frozenset(
+    [
+        ".rb",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".scala",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".cs",
+        ".php",
+        ".pl",
+        ".lua",
+        ".r",
+        ".jl",
+        ".swift",
+        ".bas",
+        ".cls",
+        ".frm",
+        ".vb",
+        ".sage",
+        ".ml",
+        ".hs",
+        ".ex",
+        ".exs",
+    ]
+)
+_PY_GRADER = re.compile(
+    r"^\s*(import|from)\s+(pytest|unittest|rewardkit)\b|^\s*def test_|^\s*@(\w+\.)?criterion\b",
+    re.M,
+)
+_JS_GRADER = re.compile(r"\b(describe|it|test)\s*\(\s*['\"`]|\bexpect\s*\(")
+_SH_GRADER = re.compile(r"\b(pytest|py\.test|unittest)\b|reward\.txt|/logs/verifier")
+_TEST_STEM = re.compile(r"(^|[_.-])(tests?|spec)([_.-]|$)", re.I)
+_GRADER_STEM = re.compile(
+    r"(^|[_.-])(checks?|checkers?|verify|verifier|grade|grader|grading|score|scorer|scoring|"
+    r"judge|evaluate|evaluator)([_.-]|$)",
+    re.I,
+)
+
+
+def is_manifest(name: str) -> bool:
+    lower = name.lower()
+    return lower in MANIFEST_FILES or (lower.startswith("requirements") and lower.endswith(".txt"))
+
+
+def is_grader_logic(file: TextFile) -> bool:
+    """Is a tests/ file code that grades, as opposed to data, assets or a copy of the
+    agent's starting code kept for a separate verifier image?"""
+    name, suffix = file.path.name, file.path.suffix.lower()
+    if is_manifest(name):
+        return False
+    is_code = suffix in _CODE_SUFFIXES or suffix in (".py", ".sh", ".bash")
+    if is_code and _GRADER_STEM.search(file.path.stem):
+        return True
+    if suffix == ".py":
+        return is_test_filename(name) or name == "conftest.py" or bool(_PY_GRADER.search(file.text))
+    if suffix in _JS_SUFFIXES:
+        return (
+            bool(re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", name))
+            or "__tests__/" in file.rel
+            or bool(_JS_GRADER.search(file.text))
+        )
+    if suffix in (".sh", ".bash"):
+        return bool(_SH_GRADER.search(file.text))
+    if suffix in _CODE_SUFFIXES:
+        return bool(_TEST_STEM.search(file.path.stem))
+    return False
 
 
 def short(value: object, limit: int = 24) -> str:
@@ -83,12 +194,22 @@ def _dockerignored(ctx: TaskContext, names: set[str]) -> bool:
     return names <= entries
 
 
-def _compare_hits(ctx: TaskContext, candidates: list[tuple[str, str, str, bool]]) -> Iterator[Hit]:
+def _same_place(env_rel: str, target: str) -> bool:
+    return env_rel == target or posixpath.basename(env_rel) == posixpath.basename(target)
+
+
+def _compare_hits(
+    ctx: TaskContext,
+    candidates: list[tuple[str, str, str, bool]],
+    unchanged_ok: bool = False,
+) -> Iterator[Hit]:
     """Compare environment files with hidden files.
 
     ``candidates`` holds (description, target path, text, allow_same_place).
     ``allow_same_place`` exempts near-identical files at the same path, which is what
     an oracle that patches an environment file is expected to produce.
+    ``unchanged_ok`` also exempts *identical* files at the same place (an oracle
+    that carries a file it does not change), except answer-named files.
     """
     threshold = ctx.settings.similarity_threshold
     for env_file in ctx.environment_text_files:
@@ -97,8 +218,15 @@ def _compare_hits(ctx: TaskContext, candidates: list[tuple[str, str, str, bool]]
         for description, target, text, allow_same_place in candidates:
             if _meaningful_length(text) < 40:
                 continue
-            same_place = env_file.rel == target or env_file.path.name == posixpath.basename(target)
+            same_place = _same_place(env_file.rel, target)
             if env_file.text == text:
+                if (
+                    unchanged_ok
+                    and allow_same_place
+                    and same_place
+                    and not _ANSWER_NAME.search(posixpath.basename(target))
+                ):
+                    continue
                 yield Hit(
                     f"{ctx.layout.environment}/{env_file.rel} is identical to {description}",
                     env_file.path,
@@ -126,11 +254,15 @@ def _compare_hits(ctx: TaskContext, candidates: list[tuple[str, str, str, bool]]
     summary="A file in the environment is identical or near-identical to the oracle script, "
     "a file in solution/, or a file that solve.sh writes with a heredoc.",
     rationale="If the answer is already on disk the agent can copy it, and a null agent "
-    "may pass outright.",
+    "may pass outright. A solution file identical to the environment file at the same "
+    "place is the oracle carrying a file it does not change; that is only reported when "
+    "the oracle changes nothing at all (the environment already holds the fix) or the "
+    "file is named like an answer.",
     hint="Remove the file from environment/, or make the environment hold the broken "
     "starting state rather than the fixed one.",
 )
 def environment_contains_solution(ctx: TaskContext) -> Iterator[Hit]:
+    unchanged_ok = _oracle_changes_something(ctx)
     candidates: list[tuple[str, str, str, bool]] = []
     for artifact in ctx.solution_artifacts:
         source = ctx.rel(artifact.source)
@@ -143,11 +275,51 @@ def environment_contains_solution(ctx: TaskContext) -> Iterator[Hit]:
         else:
             description = f"the file {source}:{artifact.line} writes to {artifact.target}"
             candidates.append((description, artifact.target, artifact.text, True))
-    yield from _compare_hits(ctx, candidates)
-    yield from _binary_matches(ctx, ctx.solution_files, "solution")
+    yield from _compare_hits(ctx, candidates, unchanged_ok)
+
+    def carried(env_path: Path, hidden_path: Path) -> bool:
+        return (
+            unchanged_ok
+            and env_path.name == hidden_path.name
+            and not _ANSWER_NAME.search(hidden_path.name)
+        )
+
+    yield from _binary_matches(ctx, ctx.solution_files, "solution", carried)
 
 
-def _binary_matches(ctx: TaskContext, hidden: list[Path], what: str) -> Iterator[Hit]:
+def _is_oracle_script(artifact: Artifact) -> bool:
+    return artifact.line == 1 and artifact.source.suffix in (".sh", ".bash")
+
+
+def _oracle_changes_something(ctx: TaskContext) -> bool:
+    """Does at least one file the oracle delivers differ from the environment file at
+    the same place (or have no counterpart there)? The oracle script itself does not
+    count, and neither does an oracle that delivers no files (one that only runs
+    commands)."""
+    env_text: dict[str, list[TextFile]] = {}
+    for env_file in ctx.environment_text_files:
+        env_text.setdefault(env_file.path.name, []).append(env_file)
+    deliverables = [a for a in ctx.solution_artifacts if not _is_oracle_script(a)]
+    for artifact in deliverables:
+        same = env_text.get(posixpath.basename(artifact.target), [])
+        if not any(f.text == artifact.text for f in same):
+            return True
+    env_binary: dict[str, set[str]] = {}
+    for path in ctx.environment_files:
+        if read_text(path) is None:
+            env_binary.setdefault(path.name, set()).add(sha256_file(path) or "")
+    for path in ctx.solution_files:
+        if read_text(path) is None and sha256_file(path) not in env_binary.get(path.name, set()):
+            return True
+    return False
+
+
+def _binary_matches(
+    ctx: TaskContext,
+    hidden: list[Path],
+    what: str,
+    exempt: Callable[[Path, Path], bool] | None = None,
+) -> Iterator[Hit]:
     env_binary = [p for p in ctx.environment_files if read_text(p) is None]
     if not env_binary:
         return
@@ -159,7 +331,7 @@ def _binary_matches(ctx: TaskContext, hidden: list[Path], what: str) -> Iterator
                 digests[digest] = path
     for path in env_binary:
         match = digests.get(sha256_file(path) or "")
-        if match is not None:
+        if match is not None and not (exempt and exempt(path, match)):
             yield Hit(
                 f"{ctx.rel(path)} is byte-identical to the {what} file {ctx.rel(match)}",
                 path,
@@ -171,9 +343,12 @@ def _binary_matches(ctx: TaskContext, hidden: list[Path], what: str) -> Iterator
     "environment-contains-tests",
     Severity.ERROR,
     Family.LEAKAGE,
-    summary="A file in the environment is identical or near-identical to a hidden test file.",
+    summary="A file in the environment is identical or near-identical to a hidden test file "
+    "that grades (test code, checkers) or holds expected answers.",
     rationale="Visible copies of the grader reveal exactly which outputs are checked, "
-    "which invites special-casing instead of solving.",
+    "which invites special-casing instead of solving. Data, assets, dependency manifests and "
+    "copies of the agent's starting code that tests/ keeps for a separate verifier image "
+    "are inputs the agent already has, so they are not compared.",
     hint="Remove the copy from environment/. Ship separate, smaller public examples if the "
     "agent needs them.",
 )
@@ -181,9 +356,14 @@ def environment_contains_tests(ctx: TaskContext) -> Iterator[Hit]:
     candidates = [
         (f"the hidden test file {ctx.rel(f.path)}", f.rel, f.text, False)
         for f in ctx.test_text_files
+        if is_grader_logic(f) or (not is_manifest(f.path.name) and _ANSWER_NAME.search(f.path.name))
     ]
     yield from _compare_hits(ctx, candidates)
-    yield from _binary_matches(ctx, ctx.test_files, "test")
+
+    def not_an_answer(env_path: Path, hidden_path: Path) -> bool:
+        return not _ANSWER_NAME.search(hidden_path.name)
+
+    yield from _binary_matches(ctx, ctx.test_files, "test", not_an_answer)
 
 
 @rule(

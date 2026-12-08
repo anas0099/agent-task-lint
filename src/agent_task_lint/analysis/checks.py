@@ -9,6 +9,10 @@ Every assertion is put in one bucket:
 
 Assertions inside a ``try`` whose broad ``except`` swallows the failure, or inside
 ``contextlib.suppress(...)``, are marked *neutralized*: they can never fail the test.
+A handler does not swallow when it re-raises, fails the test, returns a failing
+verdict (``return False``, ``return {"score": False, ...}``, ``return Score(0)``)
+or records the failure (``errors.append(exc)``, ``error = exc``, ``passed = False``),
+because the grader still sees the failure.
 """
 
 from __future__ import annotations
@@ -195,15 +199,24 @@ def _unittest_category(module: PyModule, call: ast.Call) -> str | None:
     return "content"
 
 
-def swallows(module: PyModule, func: ast.AST) -> list[Swallow]:
-    """Broad handlers that neither re-raise nor fail, and ``suppress`` blocks."""
+def swallows(
+    module: PyModule, func: ast.AST, helpers: frozenset[str] | set[str] = frozenset()
+) -> list[Swallow]:
+    """Broad handlers that hide a check's failure, and ``suppress`` blocks.
+
+    Only blocks whose body contains a check (an assertion, a unittest assert,
+    ``pytest.fail``/``raises`` or a call to a checking helper) count: a broad
+    ``except`` around plain parsing or cleanup code hides no check.
+    """
     found: list[Swallow] = []
     for node in ast.walk(func):
         if isinstance(node, ast.Try):
+            if not _contains_check(module, node.body, helpers):
+                continue
             for handler in node.handlers:
                 caught = _caught_names(handler.type)
                 broad = caught is None or bool(caught & BROAD_EXCEPTIONS)
-                if broad and not _handler_fails(module, handler.body):
+                if broad and not _handler_fails(module, handler):
                     label = "bare except" if caught is None else f"except {_fmt(caught)}"
                     found.append(Swallow(handler, label, node.body))
         elif isinstance(node, (ast.With, ast.AsyncWith)):
@@ -214,9 +227,39 @@ def swallows(module: PyModule, func: ast.AST) -> list[Swallow]:
                     "suppress",
                 ):
                     names = {(module.canonical(arg) or "").rsplit(".", 1)[-1] for arg in expr.args}
-                    if names & BROAD_EXCEPTIONS:
+                    if names & BROAD_EXCEPTIONS and _contains_check(module, node.body, helpers):
                         found.append(Swallow(node, f"suppress({_fmt(names)})", node.body))
     return found
+
+
+def _is_helper_call(call: ast.Call, helpers: frozenset[str] | set[str]) -> bool:
+    """``helper(...)`` or ``self.helper(...)`` / ``cls.helper(...)`` for a checking helper."""
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id in helpers
+    return (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in ("self", "cls")
+        and func.attr in helpers
+    )
+
+
+def _contains_check(
+    module: PyModule, body: Sequence[ast.stmt], helpers: frozenset[str] | set[str]
+) -> bool:
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assert):
+                return True
+            if isinstance(node, ast.Call) and (
+                _unittest_category(module, node) is not None
+                or module.call_name(node) in RAISES_CALLS
+                or (isinstance(node.func, ast.Attribute) and node.func.attr in UNITTEST_RAISES)
+                or _is_helper_call(node, helpers)
+            ):
+                return True
+    return False
 
 
 def _fmt(names: Iterable[str]) -> str:
@@ -236,15 +279,85 @@ def _caught_names(node: ast.AST | None) -> set[str] | None:
     return names
 
 
-def _handler_fails(module: PyModule, body: Sequence[ast.stmt]) -> bool:
-    for stmt in body:
+_FAILURE_SINKS = frozenset({"append", "add", "extend", "insert", "update", "put", "put_nowait"})
+_FAILURE_WORDS = ("fail", "error", "problem", "issue", "violation", "mismatch", "bad")
+
+
+def _is_failing_constant(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and (
+        node.value is False
+        or (
+            (isinstance(node.value, (int, float)) and not isinstance(node.value, bool))
+            and node.value == 0
+        )
+    )
+
+
+def _is_failing_verdict(node: ast.AST | None) -> bool:
+    """``False``, ``0``, or a dict/tuple/list/call that carries one at the top level,
+    such as ``{"score": False, "reasoning": ...}``, ``(False, msg)`` or ``Score(0)``."""
+    if node is None:
+        return False
+    if _is_failing_constant(node):
+        return True
+    if isinstance(node, ast.Dict):
+        return any(_is_failing_constant(value) for value in node.values)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return bool(node.elts) and _is_failing_constant(node.elts[0])
+    if isinstance(node, ast.Call):
+        return any(_is_failing_constant(arg) for arg in node.args) or any(
+            _is_failing_constant(kw.value) for kw in node.keywords
+        )
+    return False
+
+
+def _mentions(node: ast.AST, name: str | None) -> bool:
+    return name is not None and any(
+        isinstance(child, ast.Name) and child.id == name for child in ast.walk(node)
+    )
+
+
+def _names_failure(node: ast.AST) -> bool:
+    text = (node.id if isinstance(node, ast.Name) else getattr(node, "attr", "")).lower()
+    return any(word in text for word in _FAILURE_WORDS)
+
+
+def _handler_fails(module: PyModule, handler: ast.ExceptHandler) -> bool:
+    """Does the handler let the grader see the failure?"""
+    exc = handler.name
+    for stmt in handler.body:
         for node in ast.walk(stmt):
             if isinstance(node, (ast.Raise, ast.Assert)):
+                return True
+            if isinstance(node, ast.Return) and (
+                _is_failing_verdict(node.value)
+                or (node.value is not None and _mentions(node.value, exc))
+            ):
+                return True  # the failure becomes the function's verdict
+            if isinstance(node, ast.Assign) and (
+                _is_failing_constant(node.value)
+                or _mentions(node.value, exc)
+                or any(_names_failure(target) for target in node.targets)
+            ):
+                return True
+            if isinstance(node, ast.AugAssign) and _names_failure(node.target):
                 return True
             if isinstance(node, ast.Call):
                 name = module.call_name(node) or ""
                 if name in ("pytest.fail", "sys.exit", "self.fail", "os._exit"):
                     return True
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in _FAILURE_SINKS
+                    and (_names_failure(func.value) or any(_mentions(a, exc) for a in node.args))
+                ):
+                    return True
+                if any(
+                    isinstance(arg, (ast.Dict, ast.Tuple, ast.List)) and _is_failing_verdict(arg)
+                    for arg in node.args
+                ):
+                    return True  # reports {"ok": False, ...} to the caller or harness
     return False
 
 
@@ -252,8 +365,25 @@ def _node_ids(statements: Iterable[ast.stmt]) -> set[int]:
     return {id(node) for stmt in statements for node in ast.walk(stmt)}
 
 
+def _conditional_assertion_raise(node: ast.AST) -> bool:
+    """``if not ok: raise AssertionError(...)``: a hand-written assertion."""
+    if not isinstance(node, ast.If):
+        return False
+    for child in ast.walk(node):
+        if isinstance(child, ast.Raise) and child.exc is not None:
+            exc = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
+            name = exc.attr if isinstance(exc, ast.Attribute) else getattr(exc, "id", "")
+            if name in ("AssertionError", "Failed") or name.endswith("Failure"):
+                return True
+    return False
+
+
 def checking_helpers(modules: Sequence[PyModule]) -> set[str]:
-    """Names of module-level helper functions that contain assertions (transitively)."""
+    """Names of helper functions and methods that contain assertions (transitively).
+
+    An assertion is an ``assert``, a unittest assert, ``pytest.fail``/``raises``, a
+    conditional ``raise AssertionError(...)`` or a call to another checking helper.
+    Calls count both as ``helper(...)`` and as ``self.helper(...)``."""
     functions: dict[str, tuple[PyModule, FunctionNode]] = {}
     for module in modules:
         for name, node in module.functions.items():
@@ -267,12 +397,14 @@ def checking_helpers(modules: Sequence[PyModule]) -> set[str]:
             if name in helpers:
                 continue
             for child in ast.walk(node):
-                is_check = isinstance(child, ast.Assert) or (
+                is_check = (
+                    isinstance(child, ast.Assert) or _conditional_assertion_raise(child)
+                ) or (
                     isinstance(child, ast.Call)
                     and (
                         _unittest_category(module, child) is not None
                         or module.call_name(child) in RAISES_CALLS
-                        or (isinstance(child.func, ast.Name) and child.func.id in helpers)
+                        or _is_helper_call(child, helpers)
                     )
                 )
                 if is_check:
@@ -312,7 +444,7 @@ def module_skip_marker(module: PyModule) -> ast.AST | None:
 def summarize(module: PyModule, func: TestFunc, helpers: set[str]) -> TestSummary:
     summary = TestSummary(module=module, func=func)
     neutral: set[int] = set()
-    for swallow in swallows(module, func.node):
+    for swallow in swallows(module, func.node, helpers):
         neutral |= _node_ids(swallow.body)
 
     for name, _ in decorator_names(module, func):
@@ -342,7 +474,7 @@ def summarize(module: PyModule, func: TestFunc, helpers: set[str]) -> TestSummar
                 isinstance(node.func, ast.Attribute) and node.func.attr in UNITTEST_RAISES
             ):
                 summary.raises = True
-            elif isinstance(node.func, ast.Name) and node.func.id in helpers:
+            elif _is_helper_call(node, helpers):
                 summary.helper_checks = True
             elif name in ("subprocess.check_call", "subprocess.check_output") or (
                 name == "subprocess.run"

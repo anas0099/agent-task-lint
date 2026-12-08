@@ -71,7 +71,7 @@ def invalid_task_config(ctx: TaskContext) -> Iterator[Hit]:
     Severity.ERROR,
     Family.STRUCTURE,
     summary="task.toml lacks a required key (by default id, difficulty and the agent and "
-    "verifier timeouts).",
+    "verifier timeouts; for Harbor tasks task.name and the two timeouts).",
     rationale="Missing timeouts fall back to harness defaults, which silently changes how "
     "hard the task is; missing ids break result tracking.",
     hint="Add the key, or change `required-keys` in atl.toml to match your harness.",
@@ -79,7 +79,7 @@ def invalid_task_config(ctx: TaskContext) -> Iterator[Hit]:
 def missing_config_key(ctx: TaskContext) -> Iterator[Hit]:
     if ctx.config is None:
         return
-    for dotted in ctx.settings.required_keys:
+    for dotted in ctx.required_keys:
         if ctx.config_value(dotted) is None:
             yield Hit(
                 f"{ctx.layout.task_config} is missing required key `{dotted}`", ctx.config_path, 1

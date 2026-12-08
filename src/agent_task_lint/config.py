@@ -24,6 +24,8 @@ else:  # pragma: no cover - exercised on Python 3.10 only
 CONFIG_FILENAMES = ("atl.toml", ".atl.toml")
 
 DEFAULT_REQUIRED_KEYS = ("id", "difficulty", "agent.timeout_sec", "verifier.timeout_sec")
+# Harbor tasks name themselves in ``[task] name`` and carry no difficulty label.
+HARBOR_REQUIRED_KEYS = ("task.name", "agent.timeout_sec", "verifier.timeout_sec")
 DEFAULT_DIFFICULTIES = ("easy", "medium", "hard")
 DEFAULT_WRITABLE = (
     "/app",
@@ -67,7 +69,9 @@ class Settings:
     ignore: tuple[str, ...] = ()
     severity: Mapping[str, Severity] = field(default_factory=dict)
     fail_on: Severity | None = Severity.ERROR
-    required_keys: tuple[str, ...] = DEFAULT_REQUIRED_KEYS
+    # None picks a default per task: HARBOR_REQUIRED_KEYS for Harbor-style task.toml
+    # files, DEFAULT_REQUIRED_KEYS otherwise. An explicit list applies to every task.
+    required_keys: tuple[str, ...] | None = None
     difficulties: tuple[str, ...] = DEFAULT_DIFFICULTIES
     timeout_min_sec: float = 10.0
     timeout_max_sec: float = 86400.0

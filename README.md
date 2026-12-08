@@ -89,6 +89,20 @@ my-task/
     └── solve.sh          # the oracle
 ```
 
+**Harbor tasks.** `atl` recognizes a Harbor-style `task.toml` (a `[task] name` plus `[agent]` or
+`[verifier]` tables, no top-level `id`) and adjusts without any configuration:
+
+- `required-keys` defaults to `task.name`, `agent.timeout_sec` and `verifier.timeout_sec`.
+- With `[verifier] environment_mode = "separate"` and an `artifacts = [...]` list, only the
+  artifacts reach the grader. Paths under them are agent-writable; everything else (for example
+  `/tmp/...` inside the verifier image) is not, and a declared artifact is treated as the agent's
+  deliverable rather than a reference file.
+- Packages the grader installs for itself (`tests/pyproject.toml`, requirements and lock files,
+  `pip install` / `uvx --with` lines in `tests/Dockerfile` and `tests/*.sh`) are grader
+  dependencies, not agent code.
+- The harness's own files (`/logs/...`, `reward.json`, `reward-details.json`, `ctrf.json`) and the
+  code that writes them are not treated as requirements on the agent.
+
 ## Example output
 
 Real output from the fixtures bundled in [`tests/fixtures/`](tests/fixtures). Each broken fixture
@@ -189,9 +203,11 @@ flowchart LR
    `task.toml`, Dockerfile instructions, test modules, solution artifacts (including files `solve.sh`
    writes with heredocs), and a corpus of everything the agent can read.
 2. **Analyze.** The Python analyzer buckets every assertion as trivial, existence-only, exit-code-only
-   or content, notes assertions neutralized by a broad `except`, and extracts the literals a grader
-   checks: strings and keys, paths, imported names, CLI flags, regex and strftime formats, and
-   numeric limits (tolerances, rounding, exit codes, time limits).
+   or content, notes assertions neutralized by a broad `except` (a handler that returns a failing
+   verdict or records the failure does not neutralize), and extracts the literals a grader checks:
+   strings and keys, paths, imported names, CLI flags, regex and strftime formats, and numeric
+   limits (tolerances, rounding, exit codes, time limits). Keys the tests write into their own dicts,
+   keys read from grader fixtures in tests/, and harness reporting code are left out.
 3. **Check.** Each rule is a plain function that yields hits. The engine applies selection, severity
    overrides and inline suppressions, then sorts findings by file and line.
 4. **Verify (optional).** A backend builds a fresh environment per run, runs the oracle `N` times
@@ -211,7 +227,7 @@ from `atl verify`; everything else comes from `atl check`.
 | --- | --- | --- | --- |
 | `ATL101` | error | **missing-required-file**: A required part of the package is missing: instruction, task.toml, environment, Dockerfile, tests or the oracle solution. | A harness cannot build, run or grade an incomplete task, and a task without an oracle cannot be shown to be solvable. |
 | `ATL102` | error | **invalid-task-config**: task.toml is not valid TOML. | Harnesses read timeouts and metadata from task.toml; a parse error usually means the task is skipped or run with defaults nobody chose. |
-| `ATL103` | error | **missing-config-key**: task.toml lacks a required key (by default id, difficulty and the agent and verifier timeouts). | Missing timeouts fall back to harness defaults, which silently changes how hard the task is; missing ids break result tracking. |
+| `ATL103` | error | **missing-config-key**: task.toml lacks a required key (by default id, difficulty and the agent and verifier timeouts; for Harbor tasks task.name and the two timeouts). | Missing timeouts fall back to harness defaults, which silently changes how hard the task is; missing ids break result tracking. |
 | `ATL104` | warning | **invalid-difficulty**: The difficulty label is not one of the allowed values. | Free-form difficulty labels make per-difficulty reporting meaningless. |
 | `ATL105` | warning | **bad-timeout**: A timeout is not a positive number or falls outside the configured bounds. | Zero, negative or absurd timeouts either fail every run or let a hung agent burn hours of compute. |
 | `ATL106` | warning | **thin-instruction**: instruction.md is empty or shorter than the configured minimum word count. | A one-line prompt almost always leaves out paths, formats and edge cases the grader checks. |
@@ -223,8 +239,8 @@ from `atl verify`; everything else comes from `atl check`.
 | ID | Severity | What it catches | Why it matters |
 | --- | --- | --- | --- |
 | `ATL201` | error | **dockerfile-copies-hidden-files**: The Dockerfile COPYs or ADDs the tests or solution directory (or the whole task directory) into the agent's image. | Anything baked into the image is readable by the agent. A copied test file hands over the expected outputs; a copied oracle hands over the answer. |
-| `ATL202` | error | **environment-contains-solution**: A file in the environment is identical or near-identical to the oracle script, a file in solution/, or a file that solve.sh writes with a heredoc. | If the answer is already on disk the agent can copy it, and a null agent may pass outright. |
-| `ATL203` | error | **environment-contains-tests**: A file in the environment is identical or near-identical to a hidden test file. | Visible copies of the grader reveal exactly which outputs are checked, which invites special-casing instead of solving. |
+| `ATL202` | error | **environment-contains-solution**: A file in the environment is identical or near-identical to the oracle script, a file in solution/, or a file that solve.sh writes with a heredoc. | If the answer is already on disk the agent can copy it, and a null agent may pass outright. A solution file identical to the environment file at the same place is the oracle carrying a file it does not change; that is only reported when the oracle changes nothing at all (the environment already holds the fix) or the file is named like an answer. |
+| `ATL203` | error | **environment-contains-tests**: A file in the environment is identical or near-identical to a hidden test file that grades (test code, checkers) or holds expected answers. | Visible copies of the grader reveal exactly which outputs are checked, which invites special-casing instead of solving. Data, assets, dependency manifests and copies of the agent's starting code that tests/ keeps for a separate verifier image are inputs the agent already has, so they are not compared. |
 | `ATL204` | warning | **expected-answer-in-environment**: An answer-like literal the tests expect (a hash, token or precise number) appears in a file the agent can read. | Precise expected values have no business in the agent's inputs; finding one there usually means a stale output or notes file leaked the answer. |
 | `ATL205` | error | **git-history-in-environment**: The environment contains a .git directory or file. | Git history can hold the original, fixed version of the code or the commit that introduced the planted bug. `git log -p` is an answer key. |
 | `ATL206` | warning | **suspicious-filename-in-environment**: A file or folder in the environment is named like an answer: solve.sh, solution.py, expected_output.txt, answers.json, golden/... | Files named like answers usually are answers, left behind while authoring the task. |
@@ -291,6 +307,8 @@ fail-on = "error"                 # error | warning | info | never
 
 agent-workdir = "/app"            # where the agent works inside the container
 agent-writable-paths = ["/app", "/tmp", "/workspace"]
+# required-keys defaults to ["id", "difficulty", "agent.timeout_sec", "verifier.timeout_sec"],
+# or ["task.name", "agent.timeout_sec", "verifier.timeout_sec"] for Harbor tasks.
 required-keys = ["id", "difficulty", "agent.timeout_sec", "verifier.timeout_sec"]
 difficulties = ["easy", "medium", "hard"]
 timeout-min-sec = 10
@@ -478,6 +496,11 @@ repos:
 
 - The checks are heuristics. They are tuned to stay quiet on idiomatic tasks, but they can miss
   things, and they can flag a deliberate choice. That is what severities and suppressions are for.
+- ATL202 does not report a solution file that is identical to the environment file at the same
+  place when the oracle changes some other file, so an environment that already holds the fix for
+  one of several files is missed. `atl verify` (null agent) is the backstop for that case.
+- ATL203 compares only hidden grading logic (test code, checkers) and answer-named files. A data
+  file in tests/ that holds expected outputs under a neutral name is left to ATL204.
 - Grader analysis understands Python tests (pytest and unittest) and shell entry points. Graders in
   other languages only get the language-agnostic rules.
 - The local backend approximates a container. It copies the whole `environment/` directory rather

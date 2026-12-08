@@ -4,6 +4,13 @@ Each rule reports *candidates*. A literal counts as stated when it appears in
 instruction.md or, with ``search-environment = true`` (the default), in any text
 file the agent can read in environment/. Opaque answers such as hashes are left
 to the leakage rules, because those should never be stated.
+
+Grader internals are not requirements: paths the harness owns (``/logs/...``,
+``reward.json``, ``ctrf.json``), keys and strings in code that reports to those
+files, keys the tests write into their own dicts, and modules the verifier
+installs for itself. With a separate verifier (Harbor ``environment_mode =
+"separate"``), paths outside the declared ``artifacts`` exist only in the
+grader's container, so they are not output paths the agent must produce.
 """
 
 from __future__ import annotations
@@ -11,7 +18,7 @@ from __future__ import annotations
 import posixpath
 from collections.abc import Iterator
 
-from agent_task_lint.analysis.literals import Literal
+from agent_task_lint.analysis.literals import Literal, is_harness_path
 from agent_task_lint.model import Family, Hit, Severity
 from agent_task_lint.registry import rule
 from agent_task_lint.rules.leakage import short
@@ -71,6 +78,10 @@ def unstated_string(ctx: TaskContext) -> Iterator[Hit]:
 def _path_stated(ctx: TaskContext, value: str) -> bool:
     if value.startswith(_SYSTEM_PREFIXES) or value.startswith(_SCRATCH_PREFIXES):
         return True
+    if is_harness_path(value):
+        return True  # the harness's own logs and result files
+    if ctx.artifacts_scope_writes and not ctx.is_agent_writable(value):
+        return True  # lives only in the separate verifier container
     stripped = value.rstrip("/")
     roots = {ctx.settings.agent_workdir.rstrip("/"), *ctx.settings.agent_writable_paths}
     if stripped in roots or stripped.startswith(("/tests", "/solution", "/oracle")):

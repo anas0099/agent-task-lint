@@ -183,11 +183,12 @@ def exit_code_only_tests(ctx: TaskContext) -> Iterator[Hit]:
     hint="Catch only the specific exception you expect, and re-raise or call pytest.fail.",
 )
 def swallowed_failure(ctx: TaskContext) -> Iterator[Hit]:
+    helpers = checking_helpers(ctx.python_modules)
     for module in ctx.python_modules:
         for func, _ in module.scopes():
             if func is None:
                 continue
-            for swallow in swallows(module, func):
+            for swallow in swallows(module, func, helpers):
                 line = getattr(swallow.node, "lineno", func.lineno)
                 yield Hit(
                     f"`{swallow.description}` in {func.name}() swallows failures, so its "
@@ -213,7 +214,8 @@ def _hidden_or_grader_data(ctx: TaskContext, value: str, context: str = "") -> b
     rationale="The agent can overwrite the reference with its own output and make any "
     "comparison pass.",
     hint="Keep reference data inside tests/ (copied in after the agent runs) and load it "
-    "relative to the test file.",
+    "relative to the test file. With a separate verifier, only paths under the declared "
+    "`artifacts` count as agent-writable.",
 )
 def expected_from_writable(ctx: TaskContext) -> Iterator[Hit]:
     for literal in ctx.literals.paths:
@@ -221,6 +223,8 @@ def expected_from_writable(ctx: TaskContext) -> Iterator[Hit]:
         base = value.rstrip("/").rsplit("/", 1)[-1]
         if not _EXPECTED_NAME.search(base) or _hidden_or_grader_data(ctx, value, literal.context):
             continue
+        if ctx.is_artifact(value):
+            continue  # a declared artifact is the agent's deliverable, not a reference
         if ctx.is_agent_writable(value):
             yield Hit(
                 f"reference file {value!r} lives where the agent can overwrite it",

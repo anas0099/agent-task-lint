@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from agent_task_lint.analysis.corpus import Corpus
+from agent_task_lint.analysis.deps import verifier_dependency_names
 from agent_task_lint.analysis.dockerfile import Instruction, parse_dockerfile
 from agent_task_lint.analysis.files import TextFile, read_text, walk_files
 from agent_task_lint.analysis.literals import LiteralReport, extract
 from agent_task_lint.analysis.pyast import PyModule
-from agent_task_lint.config import Settings
+from agent_task_lint.config import DEFAULT_REQUIRED_KEYS, HARBOR_REQUIRED_KEYS, Settings
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -148,6 +149,76 @@ class TaskContext:
         value = self.config_value("id") or self.config_value("metadata.id")
         return str(value) if value else self.root.name
 
+    # Harbor task.toml semantics ------------------------------------------------
+
+    @cached_property
+    def is_harbor(self) -> bool:
+        """True when task.toml looks like a Harbor task (``[task] name`` plus an
+        ``[agent]`` or ``[verifier]`` table) rather than a flat ``id = ...`` file."""
+        config = self.config
+        if not config or "id" in config:
+            return False
+        return self.config_value("task.name") is not None and (
+            isinstance(config.get("agent"), dict) or isinstance(config.get("verifier"), dict)
+        )
+
+    @cached_property
+    def required_keys(self) -> tuple[str, ...]:
+        """Configured required keys, or the Harbor defaults for Harbor tasks."""
+        if self.settings.required_keys is not None:
+            return self.settings.required_keys
+        return HARBOR_REQUIRED_KEYS if self.is_harbor else DEFAULT_REQUIRED_KEYS
+
+    @cached_property
+    def verifier_separate(self) -> bool:
+        """``[verifier] environment_mode = "separate"``: the grader runs in its own
+        container and only the declared ``artifacts`` reach it from the agent."""
+        return self.config_value("verifier.environment_mode") == "separate"
+
+    @cached_property
+    def artifact_paths(self) -> tuple[str, ...]:
+        """In-container paths listed in ``artifacts`` (top level or under ``[verifier]``).
+
+        Entries may be strings or tables with a ``source`` key (Harbor's
+        multi-service form); both are returned as normalized absolute paths.
+        """
+        found: list[str] = []
+        for source in self._raw_artifacts:
+            if source.startswith("/"):
+                normalized = posixpath.normpath(source)
+                if normalized not in found:
+                    found.append(normalized)
+        return tuple(found)
+
+    @property
+    def artifacts_scope_writes(self) -> bool:
+        """Whether agent-controlled paths are exactly the declared artifacts."""
+        return self.verifier_separate and bool(self.artifact_paths)
+
+    def is_artifact(self, value: str) -> bool:
+        """Is ``value`` one of the declared artifacts (an agent deliverable)?
+
+        Absolute paths must match an artifact exactly; relative paths match on
+        the basename of a file-like artifact.
+        """
+        if not self.artifact_paths:
+            return False
+        if value.startswith("/"):
+            return posixpath.normpath(value) in self.artifact_paths
+        base = posixpath.basename(value.rstrip("/"))
+        return any(posixpath.basename(a) == base for a in self.artifact_paths)
+
+    @cached_property
+    def verifier_dependencies(self) -> frozenset[str]:
+        """Normalized names of packages the grader itself installs.
+
+        Read from the verifier side of the task: dependency manifests and lock
+        files in tests/ and install commands in tests/Dockerfile and tests/*.sh.
+        A test that imports one of these is using a grader library, not calling
+        the agent's code.
+        """
+        return verifier_dependency_names(self.test_files)
+
     # Environment ---------------------------------------------------------------
 
     @cached_property
@@ -250,8 +321,24 @@ class TaskContext:
         return files
 
     @cached_property
+    def agent_module_names(self) -> set[str]:
+        """Modules that belong to the agent: those in environment/ plus the path
+        components of declared artifacts (``/app/vllm/vllm/reasoning`` -> vllm)."""
+        names = set(self.environment_module_names)
+        for artifact in self.artifact_paths:
+            parts = [p for p in artifact.split("/") if p][1:]
+            names.update(posixpath.splitext(part)[0] for part in parts)
+        return names
+
+    @cached_property
     def literals(self) -> LiteralReport:
-        return extract(self.python_modules, self.environment_module_names, self.tests_module_names)
+        return extract(
+            self.python_modules,
+            self.agent_module_names,
+            self.tests_module_names,
+            self.verifier_dependencies,
+            frozenset(self.test_basenames),
+        )
 
     # Solution ------------------------------------------------------------------
 
@@ -292,6 +379,25 @@ class TaskContext:
         return None
 
     def is_agent_writable(self, value: str) -> bool:
+        """Can the agent control the file the grader sees at ``value``?
+
+        With a separate verifier and declared artifacts, only the artifacts reach
+        the grader: an absolute path counts when it is an artifact or lies under
+        one, and a relative path counts when it names a file artifact or when an
+        artifact is an explicit directory (``"/app/"``), since the grader's working
+        directory may then hold agent files. Otherwise every path under the agent
+        workdir or a configured writable root counts.
+        """
+        if self.artifacts_scope_writes:
+            if not value.startswith("/"):
+                return self.is_artifact(value) or any(
+                    raw.endswith("/") for raw in self._raw_artifacts
+                )
+            normalized = posixpath.normpath(value)
+            return any(
+                normalized == a or normalized.startswith(a.rstrip("/") + "/")
+                for a in self.artifact_paths
+            )
         if not value.startswith("/"):
             return True
         normalized = posixpath.normpath(value)
@@ -300,6 +406,18 @@ class TaskContext:
             if normalized == prefix or normalized.startswith(prefix + "/"):
                 return True
         return False
+
+    @cached_property
+    def _raw_artifacts(self) -> tuple[str, ...]:
+        raw: list[str] = []
+        for key in ("artifacts", "verifier.artifacts"):
+            value = self.config_value(key)
+            if isinstance(value, list):
+                for entry in value:
+                    source = entry.get("source") if isinstance(entry, dict) else entry
+                    if isinstance(source, str):
+                        raw.append(source)
+        return tuple(raw)
 
 
 def heredoc_writes(path: Path, text: str) -> list[Artifact]:

@@ -139,6 +139,19 @@ TIME_HINTS = (
     "seconds",
     "took",
 )
+# Files a grading harness writes about its own run (Harbor writes them under
+# /logs/verifier). Code that touches them is reporting, not checking the agent.
+HARNESS_LOG_ROOT = "/logs"
+HARNESS_OUTPUT_FILES = frozenset(
+    {
+        "reward.txt",
+        "reward.json",
+        "reward-details.json",
+        "reward_details.json",
+        "ctrf.json",
+        "infrastructure-error.txt",
+    }
+)
 _HEX = re.compile(r"[0-9a-fA-F]{16,}")
 _UUID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9+/_=-]{20,}")
@@ -183,6 +196,14 @@ def is_path_like(value: str) -> bool:
     return bool(dot and stem and ext.lower() in KNOWN_EXTENSIONS and re.search("[A-Za-z_]", stem))
 
 
+def is_harness_path(value: str) -> bool:
+    """A path the grading harness owns: its log directory or its own result files."""
+    stripped = value.rstrip("/")
+    if stripped == HARNESS_LOG_ROOT or value.startswith(HARNESS_LOG_ROOT + "/"):
+        return True
+    return posixpath.basename(stripped) in HARNESS_OUTPUT_FILES
+
+
 def is_answer_like(value: str) -> bool:
     """Opaque values such as hashes, UUIDs and tokens: answers, never specifications."""
     text = value.strip()
@@ -221,12 +242,40 @@ class Extractor:
         modules: list[PyModule],
         env_module_names: set[str],
         tests_module_names: set[str],
+        verifier_deps: frozenset[str] = frozenset(),
+        grader_basenames: frozenset[str] = frozenset(),
     ) -> None:
         self.modules = [m for m in modules if m.tree is not None]
         self.env_module_names = env_module_names
         self.tests_module_names = tests_module_names
+        self.verifier_deps = verifier_deps
+        self.grader_basenames = grader_basenames
         self.report = LiteralReport()
         self._seen: set[tuple[str, str, Value, str]] = set()
+        self._harness: dict[str, set[int | None]] = {}
+
+    def _in_harness_scope(self, module: PyModule, func: ast.AST | None) -> bool:
+        """Is ``func`` (or module level, for None) harness reporting code?
+
+        A scope that names a harness output path (``/logs/verifier``,
+        ``reward.json``, ``ctrf.json``) reads and writes the harness's own result
+        files. Keys and strings there describe the grader's report, not the
+        agent's output.
+        """
+        key = str(module.path)
+        if key not in self._harness:
+            scopes: set[int | None] = set()
+            for scope_func, stmt in module.scopes():
+                if any(
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and is_path_like(node.value)
+                    and is_harness_path(node.value)
+                    for node in ast.walk(stmt)
+                ):
+                    scopes.add(id(scope_func) if scope_func is not None else None)
+            self._harness[key] = scopes
+        return (id(func) if func is not None else None) in self._harness[key]
 
     def run(self) -> LiteralReport:
         for module in self.modules:
@@ -324,6 +373,8 @@ class Extractor:
 
     def _assert_strings(self, module: PyModule) -> None:
         for func, stmt in module.scopes():
+            if self._in_harness_scope(module, func):
+                continue
             env = module.env_for(func)
             scope = func.name if func else None
             for node in ast.walk(stmt):
@@ -361,7 +412,8 @@ class Extractor:
                     stack.append((target, False))
             elif isinstance(node, ast.Subscript):
                 stack.append((node.value, False))
-                stack.append((node.slice, True))
+                if not self._grader_owned(module, node.value, env):
+                    stack.append((node.slice, True))
             elif isinstance(node, ast.Dict):
                 stack.extend((key, True) for key in node.keys if key is not None)
                 stack.extend((value, False) for value in node.values)
@@ -373,7 +425,11 @@ class Extractor:
                 if isinstance(node.func, ast.Attribute):
                     stack.append((node.func.value, False))
                     attr = node.func.attr
-                    if attr == "get" and node.args:
+                    if (
+                        attr == "get"
+                        and node.args
+                        and not self._grader_owned(module, node.func.value, env)
+                    ):
                         stack.append((node.args[0], True))
                     elif attr in STRING_CHECK_METHODS:
                         stack.extend((arg, False) for arg in node.args)
@@ -407,16 +463,44 @@ class Extractor:
             context = "key" if is_key else "asserted value"
             self._add(self.report.strings, module, "string", text, const, context, scope)
 
+    def _grader_owned(
+        self, module: PyModule, base: ast.AST, env: dict[str, ast.expr], depth: int = 0
+    ) -> bool:
+        """Does the indexed object come from the grader itself: a literal the test
+        builds, or data loaded from a file that ships in tests/?"""
+        if depth > 4:
+            return False
+        if isinstance(base, (ast.Dict, ast.List, ast.Tuple, ast.DictComp, ast.ListComp)):
+            return True
+        if isinstance(base, ast.Name):
+            target = env.get(base.id)
+            return target is not None and self._grader_owned(module, target, env, depth + 1)
+        if isinstance(base, ast.Subscript):
+            return self._grader_owned(module, base.value, env, depth + 1)
+        for node in ast.walk(base):
+            value = module.resolve(node, env) if isinstance(node, ast.expr) else None
+            if isinstance(value, str) and is_path_like(value):
+                stripped = value.rstrip("/")
+                if stripped.startswith(("/tests/", "/solution/")) or (
+                    posixpath.basename(stripped) in self.grader_basenames
+                ):
+                    return True
+        return False
+
     def _keys(self, module: PyModule) -> None:
         for func, stmt in module.scopes():
-            if func is None:
+            if func is None or self._in_harness_scope(module, func):
                 continue
+            env = module.env_for(func)
             for node in ast.walk(stmt):
                 key: ast.AST | None = None
+                base: ast.AST | None = None
                 if isinstance(node, ast.Subscript):
+                    if isinstance(node.ctx, (ast.Store, ast.Del)):
+                        continue  # the test writes this key into its own dict
                     if module.canonical(node.value) in ("os.environ", "sys.modules", "environ"):
                         continue
-                    key = node.slice
+                    key, base = node.slice, node.value
                 elif (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
@@ -424,7 +508,9 @@ class Extractor:
                     and node.args
                     and module.canonical(node.func.value) not in ("os.environ", "environ")
                 ):
-                    key = node.args[0]
+                    key, base = node.args[0], node.func.value
+                if base is not None and self._grader_owned(module, base, env):
+                    continue
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
                     text = _spec_string(key.value)
                     if text and not is_path_like(text):
@@ -439,6 +525,8 @@ class Extractor:
             return True
         if top in self.tests_module_names or top == "conftest":
             return False
+        if top.lower() in self.verifier_deps:
+            return False  # installed by the grader's own image or test script
         return not (_is_stdlib(top) or top in KNOWN_THIRD_PARTY)
 
     def _interface(self, module: PyModule) -> None:
@@ -698,6 +786,12 @@ def _program_flags(tokens: list[tuple[str | None, ast.AST, bool]]) -> list[tuple
 
 
 def extract(
-    modules: list[PyModule], env_module_names: set[str], tests_module_names: set[str]
+    modules: list[PyModule],
+    env_module_names: set[str],
+    tests_module_names: set[str],
+    verifier_deps: frozenset[str] = frozenset(),
+    grader_basenames: frozenset[str] = frozenset(),
 ) -> LiteralReport:
-    return Extractor(modules, env_module_names, tests_module_names).run()
+    return Extractor(
+        modules, env_module_names, tests_module_names, verifier_deps, grader_basenames
+    ).run()
