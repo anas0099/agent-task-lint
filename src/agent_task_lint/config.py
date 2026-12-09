@@ -27,6 +27,7 @@ DEFAULT_REQUIRED_KEYS = ("id", "difficulty", "agent.timeout_sec", "verifier.time
 # Harbor tasks name themselves in ``[task] name`` and carry no difficulty label.
 HARBOR_REQUIRED_KEYS = ("task.name", "agent.timeout_sec", "verifier.timeout_sec")
 DEFAULT_DIFFICULTIES = ("easy", "medium", "hard")
+DEFAULT_MUTATION_LIMIT = 12
 DEFAULT_WRITABLE = (
     "/app",
     "/workspace",
@@ -81,6 +82,8 @@ class Settings:
     min_instruction_words: int = 25
     search_environment: bool = True
     require_dockerfile: bool = True
+    mutations: bool = False
+    mutation_limit: int = DEFAULT_MUTATION_LIMIT
     source: Path | None = None
 
     def is_enabled(self, rule_id: str) -> bool:
@@ -108,6 +111,8 @@ _SCALAR_KEYS = {
     "min_instruction_words": int,
     "search_environment": bool,
     "require_dockerfile": bool,
+    "mutations": bool,
+    "mutation_limit": int,
 }
 _LIST_KEYS = {"select", "ignore", "required_keys", "difficulties", "agent_writable_paths"}
 _TOP_KEYS = {"layout", "severity", "fail_on", *_SCALAR_KEYS, *_LIST_KEYS}
@@ -230,6 +235,8 @@ def settings_from_mapping(data: Mapping[str, Any], source: Path | None = None) -
                 expected is not bool and isinstance(value, bool)
             ):
                 raise ConfigError(f"'{raw_key}' must be of type {expected.__name__}")
+            if key == "mutation_limit" and value < 1:
+                raise ConfigError(f"'{raw_key}' must be at least 1")
             values[key] = value
     return Settings(source=source, **values)
 

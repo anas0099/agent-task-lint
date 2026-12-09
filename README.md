@@ -64,6 +64,7 @@ atl check tasks/                          # every task under a folder
 atl check tasks/ --format sarif -o atl.sarif
 atl verify --backend docker path/to/task  # oracle x3, null agent x1
 atl verify --backend local path/to/task   # same, without containers
+atl verify --mutations path/to/task       # also check the grader notices broken outputs
 atl rules                                 # the rule catalog
 atl new my-task                           # scaffold a task that passes all checks
 ```
@@ -208,7 +209,15 @@ flowchart LR
    verdict or records the failure does not neutralize), and extracts the literals a grader checks:
    strings and keys, paths, imported names, CLI flags, regex and strftime formats, and numeric
    limits (tolerances, rounding, exit codes, time limits). Keys the tests write into their own dicts,
-   keys read from grader fixtures in tests/, and harness reporting code are left out.
+   keys read from grader fixtures in tests/, and harness reporting code are left out. So is the
+   grader talking to itself: keys of dicts a test helper builds (`expected = _expected()`), keys of
+   lookup tables, and keys the tests put into their own messages (worker requests, result records)
+   when the dict being read cannot be traced to the agent's files, commands, services or pytest
+   fixtures. Prohibitions (`not in`, `!=`, `assertNotIn`) are not requirements, values the test
+   feeds to the agent's code and expects back are not unstated, and the members of
+   `x in {"TAA", "TAG", "TGA"}` are alternatives, reported once and only if none is stated.
+   A format spec such as `{ratio:.2f}` is a rounding rule only when the text it builds is compared;
+   in a failure message or a log line it is not.
 3. **Check.** Each rule is a plain function that yields hits. The engine applies selection, severity
    overrides and inline suppressions, then sorts findings by file and line.
 4. **Verify (optional).** A backend builds a fresh environment per run, runs the oracle `N` times
@@ -292,6 +301,8 @@ from `atl verify`; everything else comes from `atl check`.
 | `ATL602` | error | **null-agent-passes**: The tests pass on the untouched environment, before any agent action. | A task that is already solved measures nothing. Typical causes: the bug was never planted, a stale output file ships in the image, or the tests check too little. |
 | `ATL603` | error | **flaky-tests**: Repeated oracle runs disagree: some pass, some fail. | Flaky graders make pass rates depend on luck, timing or leftover state rather than on the agent. |
 | `ATL604` | error | **verification-error**: Verification could not run: backend unavailable, image build failure, or missing oracle or tests. | An unverifiable task should be treated as unverified, not as passing. |
+| `ATL605` | warning | **grader-ignores-output**: With `--mutations`: the tests still pass after a file the oracle produced, and the tests mention, is deleted or emptied. | If removing the agent's output does not change the verdict, the grader is not checking it, and an agent can score without producing it. |
+| `ATL606` | warning | **constant-command-passes**: With `--mutations`: the tests still pass when a program the oracle built returns the output of its first call, for one subcommand, on every call. | A grader that calls a command once, or always with the same input, accepts a hardcoded implementation that ignores its input, for example one that prints the example from the task's schema. |
 <!-- rules:end -->
 
 ## Configuration
@@ -318,6 +329,8 @@ min-instruction-words = 25
 similarity-threshold = 0.9        # near-identical file detection
 search-environment = true         # values in environment files count as stated
 require-dockerfile = true
+mutations = false                 # atl verify: also run grader mutations (ATL605, ATL606)
+mutation-limit = 12               # at most this many mutation runs per task
 
 [severity]
 ATL308 = "info"
@@ -352,7 +365,7 @@ Use `# atl: ignore-file[ATL308]` to silence a rule for a whole file and
 
 ## Runtime verification
 
-`atl verify` answers three questions for every task:
+`atl verify` answers three questions for every task, and a fourth with `--mutations`:
 
 | Rule | Question | How |
 | --- | --- | --- |
@@ -360,6 +373,7 @@ Use `# atl: ignore-file[ATL308]` to silence a rule for a whole file and
 | `ATL602` | Does doing nothing fail? | run the tests on the untouched environment |
 | `ATL603` | Is the verdict stable? | repeat the oracle run (`--repeat`, default 3) |
 | `ATL604` | Could we even tell? | backend unavailable, build failed, oracle or tests missing |
+| `ATL605` `ATL606` | Does the grader notice broken work? | `--mutations`: break one oracle output or command per run (see below) |
 
 The **docker** backend builds the image once per task, then for each run starts a container, copies
 in `solution/` and runs `solve.sh` (oracle runs only), copies in `tests/` and runs `tests/test.sh`
@@ -384,12 +398,47 @@ WORKDIR = Path(os.environ.get("ATL_WORKDIR", "/app"))
 Phase timeouts come from `agent.timeout_sec` and `verifier.timeout_sec` in `task.toml`, or
 `--timeout` for both.
 
+### Grader mutations
+
+A grader can pass the oracle and fail the null agent and still not check the work. `atl verify
+--mutations` (or `mutations = true` in config) asks a fourth question: does breaking what the
+oracle produced make the tests fail? It is off by default because it costs extra runs.
+
+| Rule | Mutation | Reported when |
+| --- | --- | --- |
+| `ATL605` | delete, then empty (0 bytes), each file the oracle created or changed that the tests mention by name (or that is a declared `artifacts` path) | the tests still pass and the file is still missing or empty after them |
+| `ATL606` | replace a program the oracle built and the tests run, one subcommand at a time, with a stub that replays the first recorded call (same stdout, exit code and written `--out` files) for every call of that subcommand | the tests still pass |
+
+How it works: one extra oracle run (`mutation: record`) snapshots the workspace before and after
+`solve.sh` and wraps every new executable the tests name with a recorder that logs each call's
+arguments, stdout, exit code and the files it wrote among its arguments. Each mutation is then a
+fresh oracle run with one change applied between `solve.sh` and the tests. The helper that does
+this inside the environment is a single standard-library Python script, so the image needs
+`python3`.
+
+ATL606 is aimed at the single-input grader: when the tests call `tool audit` once, a `tool audit`
+that prints the example from the instructions passes, and so does the replay stub. When the tests
+call a subcommand on several inputs with different expected results, replaying the first answer
+fails and nothing is reported. Calls with no arguments besides the subcommand (`tool version`) are
+not replayed.
+
+Cost: one record run plus one run per mutation, capped by `--mutation-limit` (default 12); replays
+run first, then deletes, then empties. Mutations only run when every oracle run passed and the null
+agent failed. The text report lists each mutation run with its duration and a summary note.
+
+Limitations: only programs the tests execute directly (by path or `$PATH`, not `python tool.py`)
+and files in the agent's working directory are mutated; a stub cannot replay files written to
+paths that are not in its arguments; a subcommand is a bare first argument such as `audit`, so
+programs with global options before the subcommand are replayed as a whole. A surviving mutation
+is a strong hint, not proof: a file that genuinely does not matter, or a command that should give
+the same answer for every input the tests use, also survives.
+
 > **Note:** the local backend runs `solve.sh` and the tests directly on your machine, with your
 > user's permissions. Use it for tasks you trust; use the docker backend for everything else.
 
 ## CI integration
 
-### GitHub Actions with code scanning
+### GitHub Action
 
 ```yaml
 # .github/workflows/task-lint.yml
@@ -398,30 +447,43 @@ on: [push, pull_request]
 
 permissions:
   contents: read
-  security-events: write   # needed to upload SARIF
+  security-events: write   # to upload findings to code scanning
 
 jobs:
   atl:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: anas0099/agent-task-lint@v0.3.0
         with:
-          python-version: "3.12"
-      - run: pip install agent-task-lint
-      - name: Lint tasks (SARIF)
-        run: atl check tasks/ --format sarif --output atl.sarif --fail-on never
+          paths: tasks/
+```
+
+The action lints the tasks, uploads the findings to code scanning (so they show up as alerts and
+inline annotations on pull requests), writes them to the job summary, and fails the step on any
+error. Task-level findings, such as a missing `solve.sh`, are anchored to the task's `task.toml`.
+The `@v0.3.0` tag pins the linter version as well as the action.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `paths` | `.` | Task folders, or folders of tasks, separated by spaces |
+| `fail-on` | `error` | Lowest severity that fails the step: `error`, `warning`, `info` or `never` |
+| `args` | | Extra `atl check` arguments, such as `--config atl.toml` or `--ignore ATL405` |
+| `upload-sarif` | `true` | Upload to code scanning; needs `security-events: write`. Set `false` on forks without it |
+| `sarif-file` | `atl.sarif` | Where to write the SARIF report (also the `sarif-file` output) |
+| `python-version` | `3.12` | Python that runs the linter; later steps keep their own Python |
+
+To run the linter without the action, install it and call it directly:
+
+```yaml
+      - run: pip install agent-task-lint==0.3.0
+      - run: atl check tasks/ --format sarif --output atl.sarif --fail-on never
       - uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: atl.sarif
           category: agent-task-lint
-      - name: Fail on errors
-        run: atl check tasks/ --no-hints
+      - run: atl check tasks/ --no-hints
 ```
-
-Findings then show up as code scanning alerts and inline annotations on pull requests. Task-level
-findings, such as a missing `solve.sh`, are anchored to the task's `task.toml`. For reproducible
-CI, pin the install to a tag or commit (`...agent-task-lint@<sha>`).
 
 ### pre-commit
 
@@ -442,8 +504,9 @@ repos:
   such as an environment that already holds the fix. The bundled `null-agent-passes` fixture shows
   exactly that gap.
 - **Precision over recall.** A linter that cries wolf gets disabled. "Stated" is matched
-  generously: case-insensitively, against the instruction and the files the agent can read, and
-  with a matching example counted as stating a format. Small numbers only count as stated when
+  generously: case-insensitively, against the instruction and the files the agent can read
+  (including the schema of SQLite databases it is given), and with a matching example counted as
+  stating a format. Small numbers only count as stated when
   their context is there too ("exit with status 3", "two decimal places").
 - **Specs and answers are different things.** An expected hash or a precise number is an answer.
   It must not be stated, and it must not leak. Keys, paths, flags and formats are specifications,
@@ -502,6 +565,12 @@ repos:
   one of several files is missed. `atl verify` (null agent) is the backstop for that case.
 - ATL203 compares only hidden grading logic (test code, checkers) and answer-named files. A data
   file in tests/ that holds expected outputs under a neutral name is left to ATL204.
+- ATL401 skips keys that the tests themselves write into dicts when the dict being read has no
+  traceable link to the agent (no file outside tests/, command, HTTP call, agent module or pytest
+  fixture on its path). A grader that hands the agent's output to a helper through a dispatch
+  table or a callback loses that link, so a key it reads there is not reported. Forbidden values
+  (`assert "Traceback" not in out`) are not reported either, even when the instruction should say
+  what must never appear.
 - Grader analysis understands Python tests (pytest and unittest) and shell entry points. Graders in
   other languages only get the language-agnostic rules.
 - The local backend approximates a container. It copies the whole `environment/` directory rather
@@ -511,13 +580,11 @@ repos:
 
 ## Roadmap
 
-- Grader mutation testing: perturb the oracle's output and require the tests to notice, a stronger
-  signal than the null agent.
+- Finer grader mutations: change values inside output files, not only delete or empty them.
 - Per-task overrides in `task.toml` and per-path ignores in `atl.toml`.
 - Grader analysis for JavaScript and Go test files.
 - Parallel verification and image caching across runs.
 - Autofixes for mechanical findings (pin a version, add `set -e`).
-- A PyPI release and a reusable GitHub Action.
 
 ## Development
 

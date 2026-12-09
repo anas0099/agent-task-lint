@@ -22,7 +22,7 @@ from pathlib import Path
 
 from agent_task_lint.model import RunResult
 from agent_task_lint.task import TaskContext
-from agent_task_lint.verify.base import PhaseTimeouts, relative_to, tail
+from agent_task_lint.verify.base import HOOK_TIMEOUT, Hooks, PhaseTimeouts, relative_to, tail
 
 _EXCLUDE = shutil.ignore_patterns("Dockerfile", ".dockerignore", ".git", "__pycache__")
 
@@ -62,12 +62,19 @@ class LocalBackend:
         return [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tests)]
 
     def run(
-        self, ctx: TaskContext, *, oracle: bool, label: str, timeouts: PhaseTimeouts
+        self,
+        ctx: TaskContext,
+        *,
+        oracle: bool,
+        label: str,
+        timeouts: PhaseTimeouts,
+        hooks: Hooks | None = None,
     ) -> RunResult:
         agent = "oracle" if oracle else "null"
         started = time.monotonic()
         root = Path(tempfile.mkdtemp(prefix="atl-"))
         workspace, tests, solution = root / "workspace", root / "tests", root / "solution"
+        scratch = root / "mutation"
         try:
             if ctx.environment_dir.is_dir():
                 shutil.copytree(ctx.environment_dir, workspace, ignore=_EXCLUDE)
@@ -75,25 +82,51 @@ class LocalBackend:
                 workspace.mkdir()
             env = self._env(workspace, tests, solution)
             output: list[str] = []
+
+            def failed(stage: str, step: _Step, error: str | None = None) -> RunResult:
+                return RunResult(
+                    label,
+                    agent,
+                    False,
+                    stage,
+                    step.code,
+                    time.monotonic() - started,
+                    step.timed_out,
+                    tail("\n".join(output)),
+                    error,
+                )
+
+            def hook(script: str | None) -> _Step | None:
+                if not script:
+                    return None
+                step = _call(["bash", "-c", script], workspace, env, HOOK_TIMEOUT)
+                output.append(step.output)
+                return step
+
+            if hooks is not None:
+                scratch.mkdir()
+                env["ATL_MUTATION_DIR"] = str(scratch)
+                for name, text in hooks.files.items():
+                    (scratch / name).write_text(text, encoding="utf-8")
+                step = hook(hooks.pre_agent)
+                if step is not None and step.code != 0:
+                    return failed("hook", step, "pre-agent hook failed")
             if oracle:
                 shutil.copytree(ctx.solution_dir, solution)
                 script = relative_to(ctx.solve_script, ctx.solution_dir) or ctx.solve_script.name
                 step = _call(["bash", str(solution / script)], workspace, env, timeouts.agent)
                 output.append(step.output)
                 if step.timed_out or step.code != 0:
-                    return RunResult(
-                        label,
-                        agent,
-                        False,
-                        "solve",
-                        step.code,
-                        time.monotonic() - started,
-                        step.timed_out,
-                        tail("\n".join(output)),
-                    )
+                    return failed("solve", step)
+            if hooks is not None:
+                step = hook(hooks.post_agent)
+                if step is not None and step.code != 0:
+                    return failed("hook", step, "post-agent hook failed")
             shutil.copytree(ctx.tests_dir, tests, ignore=_EXCLUDE)
             step = _call(self.test_command(ctx, tests), workspace, env, timeouts.verifier)
             output.append(step.output)
+            if hooks is not None:
+                hook(hooks.post_tests)
             return RunResult(
                 label,
                 agent,
@@ -109,6 +142,8 @@ class LocalBackend:
                 label, agent, False, "setup", None, time.monotonic() - started, error=str(exc)
             )
         finally:
+            if hooks is not None and hooks.collect is not None and scratch.is_dir():
+                shutil.copytree(scratch, hooks.collect, dirs_exist_ok=True)
             if self.keep_workdirs:
                 self.kept.append(root)
             else:

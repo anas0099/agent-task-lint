@@ -11,6 +11,7 @@ from helpers import FIXTURES, ids, lint
 
 EXPECTED = {
     "clean-task": set(),
+    "constant-command": set(),
     "flaky-tests": set(),
     "null-agent-passes": set(),
     "broken-structure": {"ATL101", "ATL103", "ATL105", "ATL106", "ATL107", "ATL108"},

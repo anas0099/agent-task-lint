@@ -23,7 +23,7 @@ FAMILY_DIGIT = {
     Family.DOCKERFILE: "5",
     Family.VERIFICATION: "6",
 }
-RUNTIME_TESTED = {"ATL601", "ATL602", "ATL603", "ATL604"}
+RUNTIME_TESTED = {"ATL601", "ATL602", "ATL603", "ATL604", "ATL605", "ATL606"}
 
 
 def test_ids_names_and_families_are_consistent() -> None:

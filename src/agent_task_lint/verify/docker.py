@@ -15,18 +15,21 @@ import hashlib
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 from agent_task_lint.model import RunResult
 from agent_task_lint.task import TaskContext
-from agent_task_lint.verify.base import PhaseTimeouts, relative_to, tail
+from agent_task_lint.verify.base import HOOK_TIMEOUT, Hooks, PhaseTimeouts, relative_to, tail
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 _TESTS_MOUNT = "/tests"
 _SOLUTION_MOUNT = "/solution"
+_MUTATION_DIR = "/tmp/atl-mutation"
 
 
 def _default_runner(
@@ -109,7 +112,13 @@ class DockerBackend:
     # Runs ----------------------------------------------------------------------
 
     def run(
-        self, ctx: TaskContext, *, oracle: bool, label: str, timeouts: PhaseTimeouts
+        self,
+        ctx: TaskContext,
+        *,
+        oracle: bool,
+        label: str,
+        timeouts: PhaseTimeouts,
+        hooks: Hooks | None = None,
     ) -> RunResult:
         agent = "oracle" if oracle else "null"
         started = time.monotonic()
@@ -129,6 +138,32 @@ class DockerBackend:
             "-e",
             f"ATL_SOLUTION_DIR={_SOLUTION_MOUNT}",
         ]
+        if hooks is not None:
+            env_flags += ["-e", f"ATL_MUTATION_DIR={_MUTATION_DIR}"]
+        output: list[str] = []
+
+        def hook(script: str | None) -> tuple[int | None, bool]:
+            if not script:
+                return 0, False
+            code, text, timed_out = self._exec(
+                name, workdir, env_flags, ["bash", "-c", script], HOOK_TIMEOUT
+            )
+            output.append(text)
+            return code, timed_out
+
+        def hook_failed(which: str, code: int | None, timed_out: bool) -> RunResult:
+            return RunResult(
+                label,
+                agent,
+                False,
+                "hook",
+                code,
+                time.monotonic() - started,
+                timed_out,
+                tail("\n".join(output)),
+                f"{which} hook failed",
+            )
+
         try:
             started_container = self._run(
                 "run",
@@ -154,7 +189,14 @@ class DockerBackend:
                     output=tail(started_container.stdout or ""),
                     error="could not start container",
                 )
-            output: list[str] = []
+            if hooks is not None:
+                with tempfile.TemporaryDirectory(prefix="atl-hooks-") as staging:
+                    for file_name, text in hooks.files.items():
+                        (Path(staging) / file_name).write_text(text, encoding="utf-8")
+                    self._run("cp", staging, f"{name}:{_MUTATION_DIR}", timeout=120)
+                code, timed_out = hook(hooks.pre_agent)
+                if timed_out or code != 0:
+                    return hook_failed("pre-agent", code, timed_out)
             if oracle:
                 self._run("cp", str(ctx.solution_dir), f"{name}:{_SOLUTION_MOUNT}", timeout=120)
                 script = relative_to(ctx.solve_script, ctx.solution_dir) or ctx.solve_script.name
@@ -177,11 +219,17 @@ class DockerBackend:
                         timed_out,
                         tail("\n".join(output)),
                     )
+            if hooks is not None:
+                code, timed_out = hook(hooks.post_agent)
+                if timed_out or code != 0:
+                    return hook_failed("post-agent", code, timed_out)
             self._run("cp", str(ctx.tests_dir), f"{name}:{_TESTS_MOUNT}", timeout=120)
             code, text, timed_out = self._exec(
                 name, workdir, env_flags, self.test_command(ctx), timeouts.verifier
             )
             output.append(text)
+            if hooks is not None:
+                hook(hooks.post_tests)
             return RunResult(
                 label,
                 agent,
@@ -197,6 +245,10 @@ class DockerBackend:
                 label, agent, False, "setup", None, time.monotonic() - started, error=str(exc)
             )
         finally:
+            if hooks is not None and hooks.collect is not None:
+                hooks.collect.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    self._run("cp", f"{name}:{_MUTATION_DIR}/.", str(hooks.collect), timeout=120)
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 self._run("rm", "-f", name, timeout=120)
 

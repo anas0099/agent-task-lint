@@ -13,7 +13,7 @@ from typing import Any
 from agent_task_lint.analysis.corpus import Corpus
 from agent_task_lint.analysis.deps import verifier_dependency_names
 from agent_task_lint.analysis.dockerfile import Instruction, parse_dockerfile
-from agent_task_lint.analysis.files import TextFile, read_text, walk_files
+from agent_task_lint.analysis.files import TextFile, read_sqlite_schema, read_text, walk_files
 from agent_task_lint.analysis.literals import LiteralReport, extract
 from agent_task_lint.analysis.pyast import PyModule
 from agent_task_lint.config import DEFAULT_REQUIRED_KEYS, HARBOR_REQUIRED_KEYS, Settings
@@ -265,6 +265,7 @@ class TaskContext:
         environment: list[str] = []
         if self.settings.search_environment:
             environment = [f.text for f in self.environment_text_files]
+            environment += [s for s in map(read_sqlite_schema, self.environment_files) if s]
         return Corpus(self.instruction_text, environment)
 
     @cached_property

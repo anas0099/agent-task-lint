@@ -5,10 +5,14 @@ The three questions every task must answer at runtime:
 1. Does the oracle pass?           (ATL601 if it never does)
 2. Does doing nothing fail?        (ATL602 if a null agent passes)
 3. Is the verdict stable?          (ATL603 if repeated oracle runs disagree)
+
+With ``mutations=True`` it also asks whether the grader notices when the oracle's
+work is broken (ATL605, ATL606); see :mod:`agent_task_lint.verify.mutation`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from agent_task_lint.config import Settings
@@ -18,6 +22,7 @@ from agent_task_lint.registry import runtime_rule
 from agent_task_lint.suppress import SuppressionIndex
 from agent_task_lint.task import TaskContext
 from agent_task_lint.verify.base import Backend, PhaseTimeouts
+from agent_task_lint.verify.mutation import MUTATION_RULES, run_mutations
 
 ORACLE_FAILS = runtime_rule(
     "ATL601",
@@ -83,12 +88,23 @@ def verify_task(
     repeat: int = 3,
     null_agent: bool = True,
     timeout: float | None = None,
+    mutations: bool | None = None,
+    mutation_limit: int | None = None,
 ) -> TaskResult:
-    """Run the oracle ``repeat`` times and a null agent once, and report problems."""
+    """Run the oracle ``repeat`` times and a null agent once, and report problems.
+
+    ``mutations`` and ``mutation_limit`` default to the ``mutations`` and
+    ``mutation-limit`` config keys.
+    """
     ctx = TaskContext(root, settings)
     suppressions = SuppressionIndex()
     findings: list[Finding] = []
     runs: list[RunResult] = []
+    notes: list[str] = []
+    if mutations is None:
+        mutations = settings.mutations
+    if mutation_limit is None:
+        mutation_limit = settings.mutation_limit
 
     def report(info: RuleInfo, hit: Hit) -> None:
         if not settings.is_enabled(info.id):
@@ -115,6 +131,8 @@ def verify_task(
             runs.append(backend.run(ctx, oracle=True, label=label, timeouts=timeouts))
         if null_agent:
             runs.append(backend.run(ctx, oracle=False, label="null agent", timeouts=timeouts))
+        if mutations:
+            _mutate(ctx, backend, timeouts, mutation_limit, runs, notes, report)
     finally:
         backend.close(ctx)
 
@@ -154,4 +172,37 @@ def verify_task(
             )
 
     findings.sort(key=Finding.sort_key)
-    return TaskResult(root=root, task_id=ctx.task_id, findings=findings, runs=runs)
+    return TaskResult(root=root, task_id=ctx.task_id, findings=findings, runs=runs, notes=notes)
+
+
+def _mutate(
+    ctx: TaskContext,
+    backend: Backend,
+    timeouts: PhaseTimeouts,
+    limit: int,
+    runs: list[RunResult],
+    notes: list[str],
+    report: Callable[[RuleInfo, Hit], None],
+) -> None:
+    """Run the mutation checks, but only on a task whose plain runs were sound."""
+    if not any(ctx.settings.is_enabled(info.id) for info in MUTATION_RULES):
+        return
+    oracle = [run for run in runs if run.agent == "oracle"]
+    if any(run.error for run in runs) or not oracle or not all(run.passed for run in oracle):
+        notes.append("mutations skipped: the oracle must pass every run first")
+        return
+    if any(run.agent == "null" and run.passed for run in runs):
+        notes.append("mutations skipped: the null agent already passes")
+        return
+    outcome = run_mutations(ctx, backend, timeouts, limit)
+    runs.extend(outcome.runs)
+    if outcome.note:
+        report(CANNOT_VERIFY, Hit(f"mutations could not run: {outcome.note}"))
+    for info, hit in outcome.hits:
+        report(info, hit)
+    ran = sum(run.agent == "mutant" for run in outcome.runs)
+    seconds = sum(run.duration for run in outcome.runs)
+    summary = f"mutations: {ran} run, {len(outcome.hits)} survived, {seconds:.1f}s"
+    if outcome.skipped:
+        summary += f"; {outcome.skipped} more skipped (mutation-limit {limit})"
+    notes.append(summary)

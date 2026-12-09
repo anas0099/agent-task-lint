@@ -63,16 +63,40 @@ def _hit(literal: Literal, message: str) -> Hit:
 )
 def unstated_string(ctx: TaskContext) -> Iterator[Hit]:
     corpus = ctx.corpus
+
+    def stated(value: str) -> bool:
+        return corpus.contains_token(value) if len(value) <= 3 else corpus.contains_text(value)
+
+    groups: dict[str, list[Literal]] = {}
     for literal in ctx.literals.strings:
+        if literal.group is not None:
+            groups.setdefault(literal.group, []).append(literal)
+            continue
         value = str(literal.value)
-        short_token = len(value) <= 3
-        if corpus.contains_token(value) if short_token else corpus.contains_text(value):
+        if stated(value):
             continue
         what = "key" if literal.context == "key" else "string"
         yield _hit(
             literal,
             f"tests check the {what} {short(value, 48)!r}, which {_where(ctx)} never mentions",
         )
+    # Accepted alternatives (``x in {"a", "b", "c"}``): stating any one of them
+    # tells the agent what kind of value is wanted, so report a set only when
+    # none of its members appears.
+    for members in groups.values():
+        if any(stated(str(m.value)) for m in members):
+            continue
+        members.sort(key=lambda m: (m.line, m.column))
+        first = members[0]
+        if len(members) == 1:
+            value = short(str(first.value), 48)
+            yield _hit(
+                first, f"tests check the string {value!r}, which {_where(ctx)} never mentions"
+            )
+            continue
+        shown = ", ".join(repr(short(str(m.value), 20)) for m in members[:3])
+        more = f" and {len(members) - 3} more" if len(members) > 3 else ""
+        yield _hit(first, f"tests accept one of {shown}{more}, which {_where(ctx)} never mentions")
 
 
 def _path_stated(ctx: TaskContext, value: str) -> bool:

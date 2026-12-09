@@ -139,6 +139,7 @@ class TaskResult:
     task_id: str
     findings: list[Finding] = field(default_factory=list)
     runs: list[RunResult] | None = None
+    notes: list[str] = field(default_factory=list)
 
     def count(self, severity: Severity) -> int:
         return sum(1 for f in self.findings if f.severity is severity)

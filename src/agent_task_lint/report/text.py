@@ -67,7 +67,7 @@ def render_text(
 def _render_runs(result: TaskResult, style: _Style, verbose: bool) -> list[str]:
     lines = [f"{display_path(result.root)} ({result.task_id})"]
     for run in result.runs or []:
-        expected = run.agent == "oracle"
+        expected = run.agent in ("oracle", "recorder")
         ok = run.passed == expected and not run.error
         if run.error:
             verdict = style("ERROR", _COLORS[Severity.ERROR])
@@ -79,6 +79,7 @@ def _render_runs(result: TaskResult, style: _Style, verbose: bool) -> list[str]:
         if (verbose or not ok) and run.output:
             for text in run.output.splitlines()[-15:]:
                 lines.append(style(f"    | {text}", _DIM))
+    lines.extend(style(f"  note: {note}", _DIM) for note in result.notes)
     return lines
 
 

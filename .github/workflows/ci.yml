@@ -34,3 +34,28 @@ jobs:
         run: |
           atl check tests/fixtures/clean-task
           atl verify --backend local tests/fixtures/clean-task
+
+  action:
+    name: GitHub Action self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean task passes
+        uses: ./
+        with:
+          paths: tests/fixtures/clean-task
+          upload-sarif: "false"
+      - name: SARIF report was written
+        run: test -s atl.sarif
+      - name: Broken task fails
+        id: broken
+        continue-on-error: true
+        uses: ./
+        with:
+          paths: tests/fixtures/leaky-dockerfile
+          upload-sarif: "false"
+      - name: Check that the broken task failed the step
+        if: ${{ steps.broken.outcome != 'failure' }}
+        run: |
+          echo "expected the action to fail on tests/fixtures/leaky-dockerfile" >&2
+          exit 1

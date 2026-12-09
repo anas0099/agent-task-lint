@@ -34,6 +34,8 @@ def results_to_dict(results: Sequence[TaskResult], base: Path | None = None) -> 
         }
         if result.runs is not None:
             entry["runs"] = [run.to_dict() for run in result.runs]
+        if result.notes:
+            entry["notes"] = list(result.notes)
         tasks.append(entry)
     return {
         "tool": "agent-task-lint",

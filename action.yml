@@ -1,0 +1,101 @@
+name: agent-task-lint
+description: "Lint AI agent benchmark tasks for leaked answers, reward hacks, unstated requirements and broken tasks."
+author: Anas Ansari
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  paths:
+    description: "Task folders (or folders of tasks) to lint, separated by spaces."
+    required: false
+    default: "."
+  fail-on:
+    description: "Lowest severity that fails the step: error, warning, info or never."
+    required: false
+    default: error
+  args:
+    description: "Extra arguments for `atl check`, such as `--config atl.toml` or `--ignore ATL405`."
+    required: false
+    default: ""
+  upload-sarif:
+    description: "Upload findings to GitHub code scanning. Needs `security-events: write` permission."
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Where to write the SARIF report."
+    required: false
+    default: atl.sarif
+  python-version:
+    description: "Python used to run the linter (3.10 or newer). It does not change the Python of later steps."
+    required: false
+    default: "3.12"
+
+outputs:
+  sarif-file:
+    description: "Path of the SARIF report."
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python for agent-task-lint
+      id: python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        update-environment: false
+
+    - name: Install agent-task-lint
+      shell: bash
+      env:
+        ATL_PYTHON: ${{ steps.python.outputs.python-path }}
+        ATL_SOURCE: ${{ github.action_path }}
+      run: |
+        "$ATL_PYTHON" -m venv "$RUNNER_TEMP/atl-venv"
+        "$RUNNER_TEMP/atl-venv/bin/python" -m pip install --quiet --disable-pip-version-check "$ATL_SOURCE"
+        echo "$RUNNER_TEMP/atl-venv/bin" >> "$GITHUB_PATH"
+
+    - name: Write SARIF report
+      shell: bash
+      env:
+        ATL_PATHS: ${{ inputs.paths }}
+        ATL_ARGS: ${{ inputs.args }}
+        ATL_SARIF: ${{ inputs.sarif-file }}
+      run: |
+        # Word splitting of ATL_PATHS and ATL_ARGS is intended: both are space-separated lists.
+        # shellcheck disable=SC2086
+        atl check $ATL_PATHS $ATL_ARGS --format sarif --output "$ATL_SARIF" --fail-on never
+
+    - name: Upload to code scanning
+      if: ${{ inputs.upload-sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: agent-task-lint
+
+    - name: Report findings
+      shell: bash
+      env:
+        ATL_PATHS: ${{ inputs.paths }}
+        ATL_ARGS: ${{ inputs.args }}
+        ATL_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        report="$RUNNER_TEMP/atl-report.txt"
+        rm -f "$report"
+        status=0
+        # shellcheck disable=SC2086
+        atl check $ATL_PATHS $ATL_ARGS --color never --fail-on "$ATL_FAIL_ON" --output "$report" || status=$?
+        if [ ! -f "$report" ]; then
+          echo "agent-task-lint did not produce a report (exit code $status)" >&2
+          exit "$(( status == 0 ? 1 : status ))"
+        fi
+        cat "$report"
+        {
+          echo "### agent-task-lint"
+          echo
+          echo '```text'
+          cat "$report"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"

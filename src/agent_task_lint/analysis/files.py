@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import re
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cached_property
@@ -26,6 +27,28 @@ def read_text(path: Path, limit: int = MAX_TEXT_BYTES) -> str | None:
     if b"\0" in data[:8192]:
         return None
     return data.decode("utf-8", errors="replace")
+
+
+def read_sqlite_schema(path: Path) -> str | None:
+    """Return the CREATE statements of a SQLite database, or None if it is not one.
+
+    An agent that is handed a database can list its tables and columns, so the
+    schema counts as text it can read. Rows are not read. The file is opened
+    read-only and immutable, so no journal is written next to it.
+    """
+    try:
+        with path.open("rb") as handle:
+            if handle.read(16) != b"SQLite format 3\0":
+                return None
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            rows = conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+    return "\n".join(row[0] for row in rows)
 
 
 def walk_files(root: Path) -> Iterator[Path]:

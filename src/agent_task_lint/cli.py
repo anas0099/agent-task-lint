@@ -84,6 +84,19 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--no-null-agent", action="store_true", help="skip the null-agent run")
     verify.add_argument("--timeout", type=float, help="override both phase timeouts (seconds)")
     verify.add_argument(
+        "--mutations",
+        action="store_true",
+        default=None,
+        help="also break the oracle's outputs and commands and check the tests notice "
+        "(ATL605, ATL606)",
+    )
+    verify.add_argument(
+        "--mutation-limit",
+        type=int,
+        metavar="N",
+        help="run at most N mutations per task (default 12, or mutation-limit in config)",
+    )
+    verify.add_argument(
         "--with-lint", action="store_true", help="also run the static rules on each task"
     )
     verify.add_argument("-v", "--verbose", action="store_true", help="show output of every run")
@@ -150,6 +163,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     settings = _settings(args)
     if args.repeat < 1:
         raise ConfigError("--repeat must be at least 1")
+    if args.mutation_limit is not None and args.mutation_limit < 1:
+        raise ConfigError("--mutation-limit must be at least 1")
     backend = make_backend(args.backend)
     results: list[TaskResult] = []
     for task in discover_tasks(args.paths, settings.layout):
@@ -160,6 +175,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             repeat=args.repeat,
             null_agent=not args.no_null_agent,
             timeout=args.timeout,
+            mutations=args.mutations,
+            mutation_limit=args.mutation_limit,
         )
         if args.with_lint:
             result.findings = sorted(

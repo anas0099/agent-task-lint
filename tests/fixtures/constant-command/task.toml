@@ -1,0 +1,12 @@
+id = "constant-command"
+difficulty = "easy"
+
+[metadata]
+category = "data-processing"
+tags = ["cli", "csv"]
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 60
