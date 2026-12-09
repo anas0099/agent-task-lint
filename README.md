@@ -453,7 +453,7 @@ jobs:
   atl:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: anas0099/agent-task-lint@v0.3.0
         with:
           paths: tasks/
@@ -478,7 +478,7 @@ To run the linter without the action, install it and call it directly:
 ```yaml
       - run: pip install agent-task-lint==0.3.0
       - run: atl check tasks/ --format sarif --output atl.sarif --fail-on never
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: atl.sarif
           category: agent-task-lint
