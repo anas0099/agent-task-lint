@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/anas0099/agent-task-lint/actions/workflows/ci.yml/badge.svg)](https://github.com/anas0099/agent-task-lint/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/agent-task-lint)](https://pypi.org/project/agent-task-lint/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/anas0099/agent-task-lint/blob/main/LICENSE)
 
 **A linter and verifier for AI agent benchmark tasks: catch leaked answers, reward hacks,
 unstated requirements and broken tasks before a model ever sees them.**
@@ -56,7 +57,7 @@ tedious to check across hundreds. That is a job for a linter.
 ## Quickstart
 
 ```bash
-pip install git+https://github.com/anas0099/agent-task-lint
+pip install agent-task-lint
 
 atl check path/to/task                    # one task
 atl check tasks/                          # every task under a folder
@@ -105,7 +106,7 @@ my-task/
 
 ## Example output
 
-Real output from the fixtures bundled in [`tests/fixtures/`](tests/fixtures). Each broken fixture
+Real output from the fixtures bundled in [`tests/fixtures/`](https://github.com/anas0099/agent-task-lint/tree/main/tests/fixtures). Each broken fixture
 plants specific problems; `clean-task` passes everything.
 
 ```text
@@ -407,7 +408,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install git+https://github.com/anas0099/agent-task-lint
+      - run: pip install agent-task-lint
       - name: Lint tasks (SARIF)
         run: atl check tasks/ --format sarif --output atl.sarif --fail-on never
       - uses: github/codeql-action/upload-sarif@v3
@@ -532,4 +533,4 @@ The test suite runs offline, needs no Docker, and finishes in a few seconds.
 
 ## License
 
-[MIT](LICENSE) © 2026 Anas Ansari
+[MIT](https://github.com/anas0099/agent-task-lint/blob/main/LICENSE) © 2026 Anas Ansari
