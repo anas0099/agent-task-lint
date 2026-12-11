@@ -242,7 +242,7 @@ from `atl verify`; everything else comes from `atl check`.
 | `ATL105` | warning | **bad-timeout**: A timeout is not a positive number or falls outside the configured bounds. | Zero, negative or absurd timeouts either fail every run or let a hung agent burn hours of compute. |
 | `ATL106` | warning | **thin-instruction**: instruction.md is empty or shorter than the configured minimum word count. | A one-line prompt almost always leaves out paths, formats and edge cases the grader checks. |
 | `ATL107` | warning | **placeholder-text**: Placeholder text such as TODO, TBD, FIXME or lorem ipsum in the instruction or task.toml. | Placeholders are a sign the task was published before it was finished. |
-| `ATL108` | error | **tests-not-collectable**: A grader test file has a syntax error or defines no test functions. | pytest reports zero collected tests as a failure in some harnesses and as a pass in others; either way the task is not being graded. |
+| `ATL108` | error | **tests-not-collectable**: A grader test file has a syntax error or defines no test functions. | pytest reports zero collected tests as a failure in some harnesses and as a pass in others; either way the task is not being graded. Inherited test methods count, and a test_*.py file that another grader file imports, or that the test script does not hand to pytest, is a helper module. |
 
 **Leakage**
 
@@ -250,7 +250,7 @@ from `atl verify`; everything else comes from `atl check`.
 | --- | --- | --- | --- |
 | `ATL201` | error | **dockerfile-copies-hidden-files**: The Dockerfile COPYs or ADDs the tests or solution directory (or the whole task directory) into the agent's image. | Anything baked into the image is readable by the agent. A copied test file hands over the expected outputs; a copied oracle hands over the answer. |
 | `ATL202` | error | **environment-contains-solution**: A file in the environment is identical or near-identical to the oracle script, a file in solution/, or a file that solve.sh writes with a heredoc. | If the answer is already on disk the agent can copy it, and a null agent may pass outright. A solution file identical to the environment file at the same place is the oracle carrying a file it does not change; that is only reported when the oracle changes nothing at all (the environment already holds the fix) or the file is named like an answer. |
-| `ATL203` | error | **environment-contains-tests**: A file in the environment is identical or near-identical to a hidden test file that grades (test code, checkers) or holds expected answers. | Visible copies of the grader reveal exactly which outputs are checked, which invites special-casing instead of solving. Data, assets, dependency manifests and copies of the agent's starting code that tests/ keeps for a separate verifier image are inputs the agent already has, so they are not compared. |
+| `ATL203` | error | **environment-contains-tests**: A file in the environment is identical or near-identical to a hidden test file that grades (test code, checkers) or holds expected answers. | Visible copies of the grader reveal exactly which outputs are checked, which invites special-casing instead of solving. Data, assets, dependency manifests and copies of the agent's starting code that tests/ keeps for a separate verifier image are inputs the agent already has, so they are not compared. Neither is a checker the Dockerfile COPYs by its own name, which the author ships on purpose; a copy of the test suite itself or of a file of answers is reported even then. |
 | `ATL204` | warning | **expected-answer-in-environment**: An answer-like literal the tests expect (a hash, token or precise number) appears in a file the agent can read. | Precise expected values have no business in the agent's inputs; finding one there usually means a stale output or notes file leaked the answer. |
 | `ATL205` | error | **git-history-in-environment**: The environment contains a .git directory or file. | Git history can hold the original, fixed version of the code or the commit that introduced the planted bug. `git log -p` is an answer key. |
 | `ATL206` | warning | **suspicious-filename-in-environment**: A file or folder in the environment is named like an answer: solve.sh, solution.py, expected_output.txt, answers.json, golden/... | Files named like answers usually are answers, left behind while authoring the task. |
@@ -264,8 +264,8 @@ from `atl verify`; everything else comes from `atl check`.
 | `ATL303` | error | **existence-only-tests**: Every effective check in the suite only tests that files exist or are non-empty. | `touch output.json` satisfies a grader that never reads the file. |
 | `ATL304` | error | **exit-code-only-tests**: Every effective check in the suite only tests exit codes or HTTP status codes (optionally plus file existence). | `exit 0`, or a server that always answers 200, satisfies a grader that never looks at the output. |
 | `ATL305` | error | **swallowed-failure**: A broad `except` (bare, Exception, BaseException, AssertionError) or `contextlib.suppress(...)` that hides failures inside the grader. | Assertions inside the block can never fail the test, so the check is silently disabled. |
-| `ATL306` | error | **expected-from-agent-writable-path**: The grader reads an expected/golden/reference file from a location the agent can write, such as /app or a relative path. | The agent can overwrite the reference with its own output and make any comparison pass. |
-| `ATL307` | warning | **self-reported-verdict**: The grader reads a results/score/status file from an agent-writable path and asserts on a pass-like value in it. | The agent can write `{"passed": true}` itself. The grader is trusting a self-reported verdict. |
+| `ATL306` | error | **expected-from-agent-writable-path**: The grader reads an expected/golden/reference file from a location the agent can write, such as /app or a relative path. | The agent can overwrite the reference with its own output and make any comparison pass. A path the grader first overwrites with a copy from /tests (`cp`, `install` or `shutil.copy*`) is safe, and a source file named `solution.*` is the agent's own program, not a reference. |
+| `ATL307` | warning | **self-reported-verdict**: The grader reads a results/score/status file from an agent-writable path and asserts on a pass-like value in it. | The agent can write `{"passed": true}` itself. The grader is trusting a self-reported verdict. An artifact collected from another service than the agent's (`service = "customer"`) is written by that service, not by the agent. |
 | `ATL308` | warning | **imports-agent-code**: The grader imports a module from the agent's workspace (a module that exists in environment/ or that the tests do not ship). | Importing agent code runs it inside the grader process. The agent can stub the function to return the expected values or patch the test helpers it imports. |
 | `ATL309` | warning | **network-in-grader**: The grader fetches from a non-local host (requests/urllib/httpx calls, or curl, wget and git clone in test scripts). | Network-dependent grading is flaky, can change after publication, and can be influenced by whoever controls the remote endpoint. |
 | `ATL310` | warning | **unseeded-randomness**: The grader draws random values (random, numpy.random) without seeding. | Unseeded graders give different verdicts on identical submissions, so pass rates measure luck as well as skill. |
@@ -454,7 +454,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: anas0099/agent-task-lint@v0.3.0
+      - uses: anas0099/agent-task-lint@v0.3.1
         with:
           paths: tasks/
 ```
@@ -462,7 +462,7 @@ jobs:
 The action lints the tasks, uploads the findings to code scanning (so they show up as alerts and
 inline annotations on pull requests), writes them to the job summary, and fails the step on any
 error. Task-level findings, such as a missing `solve.sh`, are anchored to the task's `task.toml`.
-The `@v0.3.0` tag pins the linter version as well as the action.
+The `@v0.3.1` tag pins the linter version as well as the action.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
@@ -476,7 +476,7 @@ The `@v0.3.0` tag pins the linter version as well as the action.
 To run the linter without the action, install it and call it directly:
 
 ```yaml
-      - run: pip install agent-task-lint==0.3.0
+      - run: pip install agent-task-lint==0.3.1
       - run: atl check tasks/ --format sarif --output atl.sarif --fail-on never
       - uses: github/codeql-action/upload-sarif@v4
         with:
@@ -565,6 +565,10 @@ repos:
   one of several files is missed. `atl verify` (null agent) is the backstop for that case.
 - ATL203 compares only hidden grading logic (test code, checkers) and answer-named files. A data
   file in tests/ that holds expected outputs under a neutral name is left to ATL204.
+- Which test_*.py files are test modules is read from the pytest calls in the test scripts. When
+  they pass pytest explicit files, any other test_*.py file counts as a helper module. A pytest
+  call atl cannot read (inside `bash -c "..."` or `pytest.main()` in Python) leaves every
+  test_*.py file counted as a test module.
 - ATL401 skips keys that the tests themselves write into dicts when the dict being read has no
   traceable link to the agent (no file outside tests/, command, HTTP call, agent module or pytest
   fixture on its path). A grader that hands the agent's output to a helper through a dispatch

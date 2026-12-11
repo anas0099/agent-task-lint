@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import posixpath
 import re
 from collections.abc import Iterator
 from urllib.parse import urlsplit
@@ -22,7 +23,7 @@ from agent_task_lint.analysis.shell import join_continuations
 from agent_task_lint.model import Family, Hit, Severity
 from agent_task_lint.registry import rule
 from agent_task_lint.rules.leakage import short
-from agent_task_lint.task import TaskContext
+from agent_task_lint.task import HIDDEN_MOUNTS, TaskContext
 
 _EXPECTED_NAME = re.compile(
     r"(^|[_.-])(expected|golden|reference|answers?|oracle|truth|ground[_-]?truth|solution)"
@@ -58,7 +59,7 @@ _RANDOM_FUNCS = frozenset(
         "triangular",
     }
 )
-_HIDDEN_MOUNTS = ("/tests", "/solution", "/oracle")
+_HIDDEN_MOUNTS = HIDDEN_MOUNTS
 
 
 def _summaries(ctx: TaskContext) -> list[TestSummary]:
@@ -198,6 +199,64 @@ def swallowed_failure(ctx: TaskContext) -> Iterator[Hit]:
                 )
 
 
+_SOURCE_SUFFIXES = frozenset(
+    {
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hpp",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".scala",
+        ".py",
+        ".js",
+        ".mjs",
+        ".ts",
+        ".rb",
+        ".jl",
+        ".cs",
+        ".swift",
+        ".hs",
+        ".ml",
+        ".lua",
+        ".r",
+        ".pl",
+        ".php",
+        ".sh",
+        ".f90",
+        ".zig",
+        ".nim",
+    }
+)
+_REFERENCE_WORDS = frozenset(
+    {
+        "expected",
+        "golden",
+        "reference",
+        "answer",
+        "answers",
+        "oracle",
+        "truth",
+        "ground",
+        "groundtruth",
+    }
+)
+
+
+def _is_solution_program(base: str) -> bool:
+    """``solution.cpp`` is the program the agent writes, not a reference answer.
+    ``reference_solution.py`` or a ``solution.json`` of answers still count."""
+    stem, dot, suffix = base.rpartition(".")
+    if not dot or f".{suffix.lower()}" not in _SOURCE_SUFFIXES:
+        return False
+    words = set(re.split(r"[_.-]", stem.lower()))
+    return "solution" in words and not words & _REFERENCE_WORDS
+
+
 def _hidden_or_grader_data(ctx: TaskContext, value: str, context: str = "") -> bool:
     if context == "partial" or value.startswith(_HIDDEN_MOUNTS):
         return True
@@ -212,7 +271,9 @@ def _hidden_or_grader_data(ctx: TaskContext, value: str, context: str = "") -> b
     summary="The grader reads an expected/golden/reference file from a location the agent "
     "can write, such as /app or a relative path.",
     rationale="The agent can overwrite the reference with its own output and make any "
-    "comparison pass.",
+    "comparison pass. A path the grader first overwrites with a copy from /tests (`cp`, "
+    "`install` or `shutil.copy*`) is safe, and a source file named `solution.*` is the "
+    "agent's own program, not a reference.",
     hint="Keep reference data inside tests/ (copied in after the agent runs) and load it "
     "relative to the test file. With a separate verifier, only paths under the declared "
     "`artifacts` count as agent-writable.",
@@ -223,8 +284,10 @@ def expected_from_writable(ctx: TaskContext) -> Iterator[Hit]:
         base = value.rstrip("/").rsplit("/", 1)[-1]
         if not _EXPECTED_NAME.search(base) or _hidden_or_grader_data(ctx, value, literal.context):
             continue
-        if ctx.is_artifact(value):
-            continue  # a declared artifact is the agent's deliverable, not a reference
+        if ctx.is_artifact(value) or _is_solution_program(base):
+            continue  # the agent's deliverable, not a reference
+        if value.startswith("/") and posixpath.normpath(value) in ctx.restored_paths:
+            continue  # the grader puts a trusted copy there before reading it
         if ctx.is_agent_writable(value):
             yield Hit(
                 f"reference file {value!r} lives where the agent can overwrite it",
@@ -259,7 +322,8 @@ def _asserts_verdict(module_tree: ast.AST) -> bool:
     summary="The grader reads a results/score/status file from an agent-writable path and "
     "asserts on a pass-like value in it.",
     rationale='The agent can write `{"passed": true}` itself. The grader is trusting a '
-    "self-reported verdict.",
+    "self-reported verdict. An artifact collected from another service than the agent's "
+    '(`service = "customer"`) is written by that service, not by the agent.',
     hint="Recompute the verdict inside the test from the agent's real outputs.",
 )
 def self_reported_verdict(ctx: TaskContext) -> Iterator[Hit]:

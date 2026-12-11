@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import posixpath
 import re
 import sys
@@ -16,12 +17,17 @@ from agent_task_lint.analysis.dockerfile import Instruction, parse_dockerfile
 from agent_task_lint.analysis.files import TextFile, read_sqlite_schema, read_text, walk_files
 from agent_task_lint.analysis.literals import LiteralReport, extract
 from agent_task_lint.analysis.pyast import PyModule
+from agent_task_lint.analysis.shell import join_continuations, program_name, split_commands
 from agent_task_lint.config import DEFAULT_REQUIRED_KEYS, HARBOR_REQUIRED_KEYS, Settings
 
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover
     import tomli as tomllib
+
+# Mounts the agent never sees; files there are put in place for grading.
+HIDDEN_MOUNTS = ("/tests", "/solution", "/oracle")
+_SHUTIL_COPIES = {"shutil.copy", "shutil.copyfile", "shutil.copy2"}
 
 _TOML_LINE = re.compile(r"line (\d+), column (\d+)")
 _HEREDOC_MARK = re.compile(r"<<-?\s*([\"']?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -294,13 +300,89 @@ class TaskContext:
 
     @cached_property
     def test_modules(self) -> list[PyModule]:
-        return [m for m in self.python_modules if m.is_test_file]
+        """Test-named modules that pytest collects.
+
+        When the test scripts only hand pytest explicit files
+        (``pytest /tests/test_scoring.py``), any other test_*.py file is a helper
+        those files import (``from test_trace_runner import run_traces``), not a
+        test module. Otherwise every test-named module counts.
+        """
+        modules = [m for m in self.python_modules if m.is_test_file]
+        targets = self.pytest_file_targets
+        if targets is None:
+            return modules
+        collected = [m for m in modules if m.path.name in targets]
+        return collected or modules
+
+    @cached_property
+    def pytest_file_targets(self) -> frozenset[str] | None:
+        """Basenames of the .py files the test scripts pass to pytest, or None when
+        some pytest call collects a directory, gets no paths, or none is found."""
+        targets: set[str] = set()
+        found = False
+        for script in self.shell_scripts:
+            for _, line in join_continuations(script.text):
+                for tokens in split_commands(line):
+                    args = _pytest_args(tokens)
+                    if args is None:
+                        continue
+                    found = True
+                    files = _pytest_paths(args)
+                    if files is None:
+                        return None
+                    targets.update(files)
+        return frozenset(targets) if found else None
 
     @cached_property
     def tests_module_names(self) -> set[str]:
         names = {m.path.stem for m in self.python_modules}
         names |= {p.parent.name for p in self.test_files if p.name == "__init__.py"}
         return names
+
+    @cached_property
+    def restored_paths(self) -> set[str]:
+        """Absolute paths the grader overwrites with a copy from a hidden mount, such
+        as ``install /tests/oracle.hpp /app/oracle.hpp`` in test.sh or
+        ``shutil.copyfile("/tests/oracle.hpp", "/app/oracle.hpp")``. Whatever the
+        agent left at such a path is replaced before grading."""
+
+        def hidden(path: str) -> bool:
+            return any(path == m or path.startswith(m + "/") for m in HIDDEN_MOUNTS)
+
+        restored: set[str] = set()
+
+        def add(sources: list[str], dest: str) -> None:
+            if not dest.startswith("/") or not any(hidden(s) for s in sources):
+                return
+            dest = posixpath.normpath(dest)
+            restored.add(dest)
+            # `cp /tests/x /app/` and `shutil.copy(src, "/app")` copy into a directory.
+            restored.update(posixpath.join(dest, posixpath.basename(s)) for s in sources)
+
+        for script in self.shell_scripts:
+            for _, line in join_continuations(script.text):
+                for tokens in split_commands(line):
+                    if program_name(tokens[0]) not in ("cp", "install"):
+                        continue
+                    operands = [t for t in tokens[1:] if not t.startswith("-")]
+                    if len(operands) >= 2:
+                        add(operands[:-1], operands[-1])
+
+        for module in self.python_modules:
+            for func, stmt in module.scopes():
+                env = module.env_for(func)
+                for node in ast.walk(stmt):
+                    if not (
+                        isinstance(node, ast.Call)
+                        and len(node.args) >= 2
+                        and module.call_name(node) in _SHUTIL_COPIES
+                    ):
+                        continue
+                    source = module.resolve(node.args[0], env)
+                    dest = module.resolve(node.args[1], env)
+                    if isinstance(source, str) and isinstance(dest, str):
+                        add([source], dest)
+        return restored
 
     @cached_property
     def shell_scripts(self) -> list[TextFile]:
@@ -383,21 +465,25 @@ class TaskContext:
         """Can the agent control the file the grader sees at ``value``?
 
         With a separate verifier and declared artifacts, only the artifacts reach
-        the grader: an absolute path counts when it is an artifact or lies under
-        one, and a relative path counts when it names a file artifact or when an
-        artifact is an explicit directory (``"/app/"``), since the grader's working
-        directory may then hold agent files. Otherwise every path under the agent
-        workdir or a configured writable root counts.
+        the grader, and only those collected from the agent's own service count:
+        an absolute path counts when it is such an artifact or lies under one, and a
+        relative path counts when it names a file artifact or when an artifact is an
+        explicit directory (``"/app/"``), since the grader's working directory may
+        then hold agent files. Otherwise every path under the agent workdir or a
+        configured writable root counts.
         """
         if self.artifacts_scope_writes:
+            agent_paths = [
+                posixpath.normpath(raw) for raw in self._agent_artifacts if raw.startswith("/")
+            ]
             if not value.startswith("/"):
-                return self.is_artifact(value) or any(
-                    raw.endswith("/") for raw in self._raw_artifacts
+                base = posixpath.basename(value.rstrip("/"))
+                return any(posixpath.basename(a) == base for a in agent_paths) or any(
+                    raw.endswith("/") for raw in self._agent_artifacts
                 )
             normalized = posixpath.normpath(value)
             return any(
-                normalized == a or normalized.startswith(a.rstrip("/") + "/")
-                for a in self.artifact_paths
+                normalized == a or normalized.startswith(a.rstrip("/") + "/") for a in agent_paths
             )
         if not value.startswith("/"):
             return True
@@ -410,15 +496,33 @@ class TaskContext:
 
     @cached_property
     def _raw_artifacts(self) -> tuple[str, ...]:
-        raw: list[str] = []
+        return tuple(source for source, _ in self._artifact_entries)
+
+    @cached_property
+    def _artifact_entries(self) -> tuple[tuple[str, str | None], ...]:
+        """(source, service) for every declared artifact; service is None when unset."""
+        entries: list[tuple[str, str | None]] = []
         for key in ("artifacts", "verifier.artifacts"):
             value = self.config_value(key)
             if isinstance(value, list):
                 for entry in value:
                     source = entry.get("source") if isinstance(entry, dict) else entry
+                    service = entry.get("service") if isinstance(entry, dict) else None
                     if isinstance(source, str):
-                        raw.append(source)
-        return tuple(raw)
+                        entries.append((source, service if isinstance(service, str) else None))
+        return tuple(entries)
+
+    @cached_property
+    def _agent_artifacts(self) -> tuple[str, ...]:
+        """Raw sources of the artifacts collected from the agent's own container.
+
+        Harbor runs the agent in the ``main`` service. An artifact collected from
+        another service (``{ source = "/tmp/results.json", service = "customer" }``)
+        is written by that service, not by the agent.
+        """
+        return tuple(
+            source for source, service in self._artifact_entries if service in (None, "main")
+        )
 
 
 def heredoc_writes(path: Path, text: str) -> list[Artifact]:
@@ -442,3 +546,73 @@ def heredoc_writes(path: Path, text: str) -> list[Artifact]:
         target = _VAR_PREFIX.sub("", found.group(1).strip("'\""))
         artifacts.append(Artifact(path, number, target, "\n".join(body) + ("\n" if body else "")))
     return artifacts
+
+
+# pytest options whose value is the next token (`--ctrf out.json`, `-p no:cacheprovider`).
+_PYTEST_VALUE_OPTIONS = frozenset(
+    {
+        "-p",
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "-W",
+        "-n",
+        "-r",
+        "--ctrf",
+        "--junitxml",
+        "--junit-xml",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--log-file",
+        "--json-report-file",
+        "--html",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--tb",
+        "--maxfail",
+        "--timeout",
+        "--durations",
+        "--cov",
+        "--cov-report",
+        "--import-mode",
+        "--capture",
+        "--override-ini",
+        "--pyargs",
+        "--log-level",
+        "--report-log",
+        "--dist",
+    }
+)
+
+
+def _pytest_args(tokens: list[str]) -> list[str] | None:
+    """The arguments after ``pytest`` / ``python -m pytest`` in a simple command."""
+    for index, token in enumerate(tokens):
+        if program_name(token) in ("pytest", "py.test"):
+            return tokens[index + 1 :]
+        if token == "-m" and index + 1 < len(tokens) and tokens[index + 1] == "pytest":
+            return tokens[index + 2 :]
+    return None
+
+
+def _pytest_paths(args: list[str]) -> set[str] | None:
+    """Basenames of the file targets, or None if pytest would collect a directory."""
+    files: set[str] = set()
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg.startswith("-"):
+            skip = arg in _PYTEST_VALUE_OPTIONS
+            continue
+        if arg in (">", ">>", "2>", "2>&1") or arg.startswith((">", "2>")):
+            break
+        path = arg.split("::", 1)[0]
+        if not path.endswith(".py"):
+            return None
+        files.add(posixpath.basename(path))
+    return files or None

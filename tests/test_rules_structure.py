@@ -56,6 +56,40 @@ CASES = [
         negative={"tests/helpers.py": "def helper():\n    return 1\n"},
         note="no-tests",
     ),
+    RuleCase(
+        "ATL108",
+        # The base class is not a test class, so only inheritance makes these tests.
+        positive={
+            "tests/test_outputs.py": """
+                class Excerpt:
+                    def check(self):
+                        assert True
+
+                class TestExcerptA(Excerpt):
+                    pass
+                """
+        },
+        negative={
+            "tests/test_outputs.py": """
+                class Excerpt:
+                    def test_score(self):
+                        assert True
+
+                class TestExcerptA(Excerpt):
+                    pass
+                """
+        },
+        note="inherited-tests",
+    ),
+    RuleCase(
+        "ATL108",
+        positive={"tests/test_scoring.py": "def score():\n    return 1\n"},
+        negative={
+            "tests/test_scoring.py": "def score():\n    return 1\n",
+            "tests/checks.py": "import test_scoring as domain\n\ndomain.score()\n",
+        },
+        note="imported-helper",
+    ),
 ]
 
 

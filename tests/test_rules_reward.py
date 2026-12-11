@@ -22,6 +22,14 @@ def test_counts() -> None:
     assert json.loads(OUTPUT.read_text()) == EXPECTED
 """
 CLEAN_TEST_SH = read_fixture("clean-task/tests/test.sh")
+COMPARES_ORACLE = (
+    "    assert json.loads(OUTPUT.read_text()) == "
+    'json.loads(Path("/app/oracle.json").read_text())\n'
+)
+TRACE_RUNNER = """
+def testid(value: str) -> str:
+    return f'[data-testid="{value}"]'
+"""
 
 
 def grader(body: str, *, with_content: bool = False) -> dict[str, str]:
@@ -50,6 +58,31 @@ CASES = [
             "\n\ndef check(data: dict) -> None:\n    assert data == EXPECTED\n\n\n"
             "def test_via_helper() -> None:\n    check(json.loads(OUTPUT.read_text()))\n"
         ),
+    ),
+    RuleCase(
+        "ATL302",
+        # pytest collects the whole directory, so testid() really is a test.
+        positive={
+            **grader(
+                "\nfrom test_trace_runner import testid\n\n\n"
+                "def test_counts() -> None:\n"
+                '    assert testid("x") and json.loads(OUTPUT.read_text()) == EXPECTED\n'
+            ),
+            "tests/test_trace_runner.py": TRACE_RUNNER,
+        },
+        # pytest only runs test_outputs.py; test_trace_runner.py is its helper module.
+        negative={
+            **grader(
+                "\nfrom test_trace_runner import testid\n\n\n"
+                "def test_counts() -> None:\n"
+                '    assert testid("x") and json.loads(OUTPUT.read_text()) == EXPECTED\n'
+            ),
+            "tests/test_trace_runner.py": TRACE_RUNNER,
+            "tests/test.sh": CLEAN_TEST_SH.replace(
+                '"${ATL_TESTS_DIR:-/tests}"', '"${ATL_TESTS_DIR:-/tests}/test_outputs.py" -rA'
+            ),
+        },
+        note="helper-module",
     ),
     RuleCase(
         "ATL303",
@@ -112,6 +145,42 @@ CASES = [
             '    reference = Path(__file__).parent / "expected_counts.json"\n'
             "    assert json.loads(OUTPUT.read_text()) == json.loads(reference.read_text())\n"
         ),
+    ),
+    RuleCase(
+        "ATL306",
+        # Copying from a path the agent controls does not make the reference trusted.
+        positive=grader(
+            "\nimport shutil\n\n\ndef test_matches_oracle() -> None:\n"
+            '    shutil.copyfile("/app/backup.json", "/app/oracle.json")\n' + COMPARES_ORACLE
+        ),
+        negative=grader(
+            '\nimport shutil\n\nTRUSTED = "/tests/oracle.json"\n\n\n'
+            "def test_matches_oracle() -> None:\n"
+            '    shutil.copyfile(TRUSTED, "/app/oracle.json")\n' + COMPARES_ORACLE
+        ),
+        note="trusted-copy-python",
+    ),
+    RuleCase(
+        "ATL306",
+        positive=grader("\n\ndef test_matches_oracle() -> None:\n" + COMPARES_ORACLE),
+        negative={
+            **grader("\n\ndef test_matches_oracle() -> None:\n" + COMPARES_ORACLE),
+            "tests/test.sh": CLEAN_TEST_SH.replace(
+                "python3 -m pytest",
+                "install -m 0644 /tests/oracle.json /app/oracle.json\npython3 -m pytest",
+            ),
+        },
+        note="trusted-copy-shell",
+    ),
+    RuleCase(
+        "ATL306",
+        positive=grader(
+            '\n\ndef test_runs() -> None:\n    assert Path("/app/reference_solution.py").exists()\n'
+        ),
+        negative=grader(
+            '\n\ndef test_compiles() -> None:\n    assert Path("/app/solution.cpp").exists()\n'
+        ),
+        note="solution-program",
     ),
     RuleCase(
         "ATL307",

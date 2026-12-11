@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-11
+
+Five false alarms found by running 0.3.0 on Terminal-Bench. On its 52 newest tasks the findings
+drop from 330 to 321, and the 9 removed are exactly these cases. On 104 older Terminal-Bench tasks
+one finding is removed (a checker source copied only into a build stage). No new findings appear
+on either set.
+
+### Fixed
+
+- ATL108 counts test methods a `Test*` class inherits from a base class in the same file, which
+  pytest collects. A test_*.py file that another grader file imports
+  (`import test_scoring as domain`) is a helper module, not a test file.
+- When the test scripts pass pytest explicit files (`python -m pytest /tests/test_scoring.py`),
+  other test_*.py files are helper modules. Their `test*`-named helpers, such as `testid()`, are
+  no longer reported as tests without assertions (ATL302) or by the other grader rules.
+- ATL306 no longer reports a reference path that the grader first overwrites with a copy from
+  /tests (`install /tests/oracle.hpp /app/oracle.hpp` in test.sh, or `shutil.copyfile` in the
+  tests), or a source file named `solution.*`, which is the agent's own program. A copy from a
+  path the agent controls still counts as agent-writable.
+- With a separate verifier, an artifact collected from another service
+  (`{ source = "/tmp/results.json", service = "customer" }`) no longer counts as written by the
+  agent, so ATL307 and the other agent-writable checks skip it. Artifacts from `main`, or with no
+  service, still count.
+- ATL203 no longer compares a file the Dockerfile COPYs by its own name
+  (`COPY check_routing.py /app/check_routing.py`) with hidden checkers: the author ships it on
+  purpose. A shipped copy of the test suite itself (`test_*.py`, `*.test.js`) or of a file of
+  answers is still reported.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
@@ -81,6 +109,7 @@ Initial release: 41 rules in six families (structure, leakage, reward hacking, u
 requirements, Dockerfile hygiene, runtime verification), `atl check`, `atl verify` with local and
 Docker backends, `atl new`, and text, JSON and SARIF output.
 
+[0.3.1]: https://github.com/anas0099/agent-task-lint/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/anas0099/agent-task-lint/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/anas0099/agent-task-lint/compare/7937018...v0.2.0
 [0.1.0]: https://github.com/anas0099/agent-task-lint/tree/7937018

@@ -157,6 +157,53 @@ class PyModule:
                         found.append(TestFunc(item, item.name, stmt.name))
         return found
 
+    def collects_tests(self) -> bool:
+        """Whether pytest would collect at least one test from this module.
+
+        Unlike :meth:`tests`, this also counts test methods a ``Test*`` class
+        inherits from a base class defined in the same module, which pytest
+        collects on the subclass.
+        """
+        if self.tests():
+            return True
+        if self.tree is None or not self.is_test_file:
+            return False
+        classes = {s.name: s for s in self.tree.body if isinstance(s, ast.ClassDef)}
+
+        def has_test_method(node: ast.ClassDef, seen: set[str]) -> bool:
+            if node.name in seen:
+                return False
+            seen.add(node.name)
+            for item in node.body:
+                if isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and item.name.startswith("test"):
+                    return True
+            return any(
+                isinstance(base, ast.Name)
+                and base.id in classes
+                and has_test_method(classes[base.id], seen)
+                for base in node.bases
+            )
+
+        return any(_is_test_class(c) and has_test_method(c, set()) for c in classes.values())
+
+    @property
+    def imported_modules(self) -> set[str]:
+        """Top-level names of the modules this module imports, relative imports included."""
+        names: set[str] = set()
+        if self.tree is None:
+            return names
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    names.add(node.module.split(".")[0])
+                elif node.level:  # from . import helpers
+                    names.update(alias.name for alias in node.names)
+        return names
+
     def env_for(self, func: FunctionNode | None) -> dict[str, ast.expr]:
         """Name bindings visible in ``func``: module assignments plus local ones."""
         env = dict(self.assignments)

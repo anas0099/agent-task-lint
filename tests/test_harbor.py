@@ -165,6 +165,23 @@ CASES = [
         note="separate-verifier",
     ),
     RuleCase(
+        "ATL307",
+        # Collected from the agent's own service ("main"), so the agent could write it.
+        positive={
+            "task.toml": harbor('[{ source = "/tmp/results.json", service = "main" }]'),
+            "tests/test_outputs.py": TRUSTS_TMP_VERDICT,
+        },
+        # Written by another service the agent does not run in.
+        negative={
+            "task.toml": harbor(
+                '[{ source = "/tmp/results.json", service = "customer" },'
+                ' { source = "/app/level_counts.json", service = "main" }]'
+            ),
+            "tests/test_outputs.py": TRUSTS_TMP_VERDICT,
+        },
+        note="sidecar-artifact",
+    ),
+    RuleCase(
         "ATL402",
         positive={
             "task.toml": harbor('["/app/"]'),

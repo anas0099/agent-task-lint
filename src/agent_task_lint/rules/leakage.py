@@ -202,6 +202,7 @@ def _compare_hits(
     ctx: TaskContext,
     candidates: list[tuple[str, str, str, bool]],
     unchanged_ok: bool = False,
+    shipped: frozenset[Path] = frozenset(),
 ) -> Iterator[Hit]:
     """Compare environment files with hidden files.
 
@@ -210,6 +211,8 @@ def _compare_hits(
     an oracle that patches an environment file is expected to produce.
     ``unchanged_ok`` also exempts *identical* files at the same place (an oracle
     that carries a file it does not change), except answer-named files.
+    ``shipped`` environment files are only compared with test files and
+    answer-named files, which stay hidden even when the author ships a copy.
     """
     threshold = ctx.settings.similarity_threshold
     for env_file in ctx.environment_text_files:
@@ -217,6 +220,8 @@ def _compare_hits(
             continue
         for description, target, text, allow_same_place in candidates:
             if _meaningful_length(text) < 40:
+                continue
+            if env_file.path in shipped and not _never_shipped(posixpath.basename(target)):
                 continue
             same_place = _same_place(env_file.rel, target)
             if env_file.text == text:
@@ -348,7 +353,9 @@ def _binary_matches(
     rationale="Visible copies of the grader reveal exactly which outputs are checked, "
     "which invites special-casing instead of solving. Data, assets, dependency manifests and "
     "copies of the agent's starting code that tests/ keeps for a separate verifier image "
-    "are inputs the agent already has, so they are not compared.",
+    "are inputs the agent already has, so they are not compared. Neither is a checker the "
+    "Dockerfile COPYs by its own name, which the author ships on purpose; a copy of the test "
+    "suite itself or of a file of answers is reported even then.",
     hint="Remove the copy from environment/. Ship separate, smaller public examples if the "
     "agent needs them.",
 )
@@ -358,12 +365,39 @@ def environment_contains_tests(ctx: TaskContext) -> Iterator[Hit]:
         for f in ctx.test_text_files
         if is_grader_logic(f) or (not is_manifest(f.path.name) and _ANSWER_NAME.search(f.path.name))
     ]
-    yield from _compare_hits(ctx, candidates)
+    yield from _compare_hits(ctx, candidates, shipped=_copied_by_name(ctx))
 
     def not_an_answer(env_path: Path, hidden_path: Path) -> bool:
         return not _ANSWER_NAME.search(hidden_path.name)
 
     yield from _binary_matches(ctx, ctx.test_files, "test", not_an_answer)
+
+
+def _never_shipped(name: str) -> bool:
+    """Hidden files whose visible copy is reported even when shipped on purpose: the
+    test suite itself (every assertion it makes) and files of answers."""
+    return bool(
+        is_test_filename(name)
+        or re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", name)
+        or _ANSWER_NAME.search(name)
+    )
+
+
+def _copied_by_name(ctx: TaskContext) -> frozenset[Path]:
+    """Environment files the Dockerfile COPYs or ADDs by their own name
+    (``COPY check_routing.py /app/check_routing.py``): shipped to the agent on
+    purpose, unlike files swept in by ``COPY . /app``."""
+    if not ctx.dockerfile:
+        return frozenset()
+    named: set[str] = set()
+    for ins in ctx.dockerfile:
+        if ins.keyword not in ("COPY", "ADD") or "from" in ins.flags or len(ins.args) < 2:
+            continue
+        for source in ins.args[:-1]:
+            if any(ch in source for ch in "*?[$") or "://" in source:
+                continue
+            named.add(posixpath.normpath(posixpath.join(ctx.layout.docker_context, source)))
+    return frozenset(f.path for f in ctx.environment_text_files if ctx.rel(f.path) in named)
 
 
 @rule(

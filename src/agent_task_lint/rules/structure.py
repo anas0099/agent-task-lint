@@ -207,7 +207,9 @@ def placeholder_text(ctx: TaskContext) -> Iterator[Hit]:
     Family.STRUCTURE,
     summary="A grader test file has a syntax error or defines no test functions.",
     rationale="pytest reports zero collected tests as a failure in some harnesses and as a "
-    "pass in others; either way the task is not being graded.",
+    "pass in others; either way the task is not being graded. Inherited test methods count, "
+    "and a test_*.py file that another grader file imports, or that the test script does not "
+    "hand to pytest, is a helper module.",
     hint="Fix the syntax error or add test_* functions.",
 )
 def tests_not_collectable(ctx: TaskContext) -> Iterator[Hit]:
@@ -220,5 +222,16 @@ def tests_not_collectable(ctx: TaskContext) -> Iterator[Hit]:
                 error.lineno,
                 error.offset,
             )
-        elif module.is_test_file and not module.tests():
+        elif (
+            module.is_test_file
+            and module in ctx.test_modules  # pytest is pointed at it
+            and not module.collects_tests()
+            # A test_*.py file another grader module imports is a helper
+            # (`import test_scoring as domain`), not a pytest file.
+            and not any(
+                module.path.stem in other.imported_modules
+                for other in ctx.python_modules
+                if other is not module
+            )
+        ):
             yield Hit(f"{module.path.name} defines no test functions", module.path, 1)

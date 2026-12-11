@@ -13,6 +13,30 @@ TESTS = read_fixture("clean-task/tests/test_outputs.py")
 STATS_ORACLE = read_fixture("null-agent-passes/solution/solve.sh")
 FIXED_STATS = STATS_ORACLE.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0] + "\n"
 DIGEST = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8"
+CHECKER = '''
+"""Validate /app/level_counts.json. Run: python3 /app/check_counts.py"""
+import json
+import sys
+
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+
+
+def check(path: str) -> list[str]:
+    data = json.load(open(path))
+    return [level for level in LEVELS if not isinstance(data.get(level), int)]
+
+
+if __name__ == "__main__":
+    problems = check("/app/level_counts.json")
+    print("ok" if not problems else f"missing: {problems}")
+    sys.exit(1 if problems else 0)
+'''
+PUBLIC_CHECKER_DOCKERFILE = """\
+FROM python:3.12-slim-bookworm
+WORKDIR /app
+COPY logs/ /app/logs/
+COPY check_counts.py /app/check_counts.py
+"""
 HASH_TEST = f'''
 import hashlib
 import os
@@ -77,6 +101,45 @@ CASES = [
         note="already-patched",
     ),
     RuleCase("ATL203", positive={"environment/visible_tests.py": TESTS}),
+    RuleCase(
+        "ATL203",
+        # A checker swept in with the whole directory may be an accident...
+        positive={
+            "tests/verifier_check_counts.py": CHECKER,
+            "environment/check_counts.py": CHECKER,
+            "environment/Dockerfile": PUBLIC_CHECKER_DOCKERFILE.replace(
+                "COPY check_counts.py /app/check_counts.py", "COPY . /app/"
+            ),
+        },
+        # ...one the Dockerfile copies by name is shipped to the agent on purpose.
+        negative={
+            "tests/verifier_check_counts.py": CHECKER,
+            "environment/check_counts.py": CHECKER,
+            "environment/Dockerfile": PUBLIC_CHECKER_DOCKERFILE,
+        },
+        note="public-checker",
+    ),
+    RuleCase(
+        "ATL203",
+        # Shipping the hidden test suite itself by name still shows every assertion.
+        positive={
+            "environment/test_outputs.py": TESTS,
+            "environment/Dockerfile": PUBLIC_CHECKER_DOCKERFILE.replace(
+                "check_counts.py", "test_outputs.py"
+            ),
+        },
+        note="shipped-test-suite",
+    ),
+    RuleCase(
+        "ATL203",
+        # Copying a file of answers by name is still a leak.
+        positive={
+            "tests/expected_counts.py": CHECKER,
+            "environment/check_counts.py": CHECKER,
+            "environment/Dockerfile": PUBLIC_CHECKER_DOCKERFILE,
+        },
+        note="public-checker-answers",
+    ),
     RuleCase(
         "ATL204",
         positive={"tests/test_outputs.py": HASH_TEST, "environment/logs/notes.txt": DIGEST},
