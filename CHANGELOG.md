@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- ATL312 (masked-exit-status) no longer reports a final `exit 0` in a script that writes a reward
+  file: Harbor reads the file, not the exit code.
+- ATL312 reports a test runner piped into another command without `pipefail` when the status of
+  the pipe decides the result, as in `if pytest ... | tee log; then`. The status is that of `tee`,
+  so such a grader passes every submission. Scripts that read the log instead are not reported.
+
 ## [0.4.0] - 2026-12-17
 
 Two new rules for pytest graders that an agent with root can defeat by planting one or two files.

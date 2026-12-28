@@ -497,6 +497,26 @@ def skipped_grader_test(ctx: TaskContext) -> Iterator[Hit]:
 _MASKED = re.compile(r"(\|\|\s*(true|:|exit\s+0)\b)|(;\s*exit\s+0\s*$)|(;\s*true\s*$)")
 _SET_E = re.compile(r"^\s*set\s+(-[a-zA-Z]*e[a-zA-Z]*|-o\s+errexit)\b")
 _RUNS_TESTS = re.compile(r"\b(pytest|py\.test|unittest|test_\w+\.py)\b")
+_REWARD_FILE = re.compile(r"\breward\.(txt|json)\b")
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+_PIPED_TESTS = re.compile(r"\b(?:pytest|py\.test|unittest)\b[^|;]*(?<!\|)\|(?![|])(?P<rest>.*)")
+_PIPEFAIL = re.compile(r"^\s*set\s.*\bpipefail\b")
+
+
+def _pipe_decides(line: str, following: str | None, reward_file: bool) -> bool:
+    """Whether the verdict comes from a pipeline that starts with the test runner.
+
+    Without pipefail, the status of ``pytest | tee log`` is that of tee. That is harmless
+    when the script reads the log instead of the status.
+    """
+    piped = _PIPED_TESTS.search(_QUOTED.sub("''", line))
+    if piped is None:
+        return False
+    if re.match(r"\s*(if|while|until)\s", line) or "&&" in piped["rest"] or "$?" in piped["rest"]:
+        return True
+    if following is None:
+        return not reward_file  # the harness reads the exit code of the last command
+    return "$?" in following
 
 
 @rule(
@@ -505,10 +525,11 @@ _RUNS_TESTS = re.compile(r"\b(pytest|py\.test|unittest|test_\w+\.py)\b")
     Severity.ERROR,
     Family.REWARD_HACKING,
     summary="The test script discards the test runner's exit status (`pytest || true`, "
-    "`; exit 0`, or a final `exit 0` without `set -e`).",
-    rationale="The harness reads the script's exit code. If it is always 0, every "
+    "`; exit 0`, `pytest | tee log` without `pipefail`, or a final `exit 0` without `set -e` in a "
+    "script that writes no reward file).",
+    rationale="The verdict comes from the exit status of the tests. If that is always 0, every "
     "submission passes.",
-    hint="Let the runner's exit code propagate: use `set -e`, or `exit $?` after pytest.",
+    hint="Let the runner's exit code propagate: use `set -eo pipefail`, or `exit $?` after pytest.",
 )
 def masked_exit_status(ctx: TaskContext) -> Iterator[Hit]:
     for script in ctx.shell_scripts:
@@ -517,16 +538,35 @@ def masked_exit_status(ctx: TaskContext) -> Iterator[Hit]:
             for number, line in join_continuations(script.text)
             if line.strip() and not line.strip().startswith("#")
         ]
+        reward_file = any(_REWARD_FILE.search(line) for _, line in logical)
+        pipe_checked = any("PIPESTATUS" in line for _, line in logical)
         runs_tests = False
         errexit = False
-        for number, line in logical:
+        for index, (number, line) in enumerate(logical):
             if _SET_E.match(line):
                 errexit = True
+            if _PIPEFAIL.match(line):
+                pipe_checked = True
             if _RUNS_TESTS.search(line):
                 runs_tests = True
                 if _MASKED.search(line):
                     yield Hit("test runner failure is masked on this line", script.path, number)
-        if runs_tests and not errexit and logical and logical[-1][1].strip() == "exit 0":
+                following = logical[index + 1][1] if index + 1 < len(logical) else None
+                if not pipe_checked and _pipe_decides(line, following, reward_file):
+                    yield Hit(
+                        "test runner is piped without `set -o pipefail`, so the last command in "
+                        "the pipe decides the result",
+                        script.path,
+                        number,
+                    )
+        # With a reward file, the harness does not read the exit code.
+        if (
+            runs_tests
+            and not errexit
+            and not reward_file
+            and logical
+            and logical[-1][1].strip() == "exit 0"
+        ):
             yield Hit(
                 "script ends with `exit 0` without `set -e`, discarding the test result",
                 script.path,
