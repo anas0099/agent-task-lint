@@ -25,6 +25,8 @@ CLEAN_TEST_SH = read_fixture("clean-task/tests/test.sh")
 CLEAN_TOML = read_fixture("clean-task/task.toml")
 WITHOUT_NOCONFTEST = CLEAN_TEST_SH.replace("--noconftest ", "")
 WITHOUT_CONFIG = CLEAN_TEST_SH.replace("-c /dev/null ", "")
+RUN_PYTEST = "pytest --noconftest -c /dev/null /tests/test_outputs.py"
+WRITE_REWARD = "[ $code = 0 ] && echo 1 > /logs/verifier/reward.txt\n"
 COMPARES_ORACLE = (
     "    assert json.loads(OUTPUT.read_text()) == "
     'json.loads(Path("/app/oracle.json").read_text())\n'
@@ -269,6 +271,39 @@ CASES = [
         positive={"tests/test.sh": CLEAN_TEST_SH.replace("set -euo pipefail\n", "") + "exit 0\n"},
         negative={"tests/test.sh": CLEAN_TEST_SH + "exit 0\n"},
         note="final-exit",
+    ),
+    RuleCase(
+        "ATL312",
+        positive={"tests/test.sh": f"{RUN_PYTEST}\nexit 0\n"},
+        negative={"tests/test.sh": f"{RUN_PYTEST}\ncode=$?\n{WRITE_REWARD}exit 0\n"},
+        note="final-exit-with-reward-file",
+    ),
+    RuleCase(
+        "ATL312",
+        positive={"tests/test.sh": f"if {RUN_PYTEST} | tee /tmp/log; then\n  {WRITE_REWARD}fi\n"},
+        negative={
+            "tests/test.sh": "#!/bin/bash\nset -o pipefail\n"
+            f"if {RUN_PYTEST} | tee /tmp/log; then\n  {WRITE_REWARD}fi\n"
+        },
+        note="pipe-in-if",
+    ),
+    RuleCase(
+        "ATL312",
+        positive={"tests/test.sh": f"{RUN_PYTEST} 2>&1 | tee /tmp/log\ncode=$?\n{WRITE_REWARD}"},
+        negative={
+            "tests/test.sh": f"{RUN_PYTEST} 2>&1 | tee /tmp/log\n"
+            f"code=${{PIPESTATUS[0]}}\n{WRITE_REWARD}"
+        },
+        note="pipe-then-status",
+    ),
+    RuleCase(
+        "ATL312",
+        positive={"tests/test.sh": f"{RUN_PYTEST} | tee /tmp/log\n"},
+        negative={
+            "tests/test.sh": f"{RUN_PYTEST} -k 'a|b' | tee /tmp/log\n"
+            "python3 /tests/parse.py /tmp/log > /logs/verifier/reward.txt\n"
+        },
+        note="pipe-last-command",
     ),
     RuleCase(
         "ATL313",
